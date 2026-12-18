@@ -16,7 +16,7 @@ from typing import Any
 import failure_store
 import scan_harness
 
-GRADER_VERSION = "v2.0"
+GRADER_VERSION = "v2.1"
 MONTHLY_REFRESH_DAYS = 28
 DEFAULT_MAX_CALLS_PER_RUN = 4
 STABILITY_REQUIRED_PASSES = 2
@@ -799,8 +799,10 @@ def grade_case_response(
         if len(non_empty_lines) > 15 or len(txt) > 700:
             failures.append(f"篇幅偏长（{len(non_empty_lines)} 行 / {len(txt)} 字，要求简单说）")
         raw_cmds = re.findall(r"\bgit\s+(?:remote|push|init|commit|branch|checkout|pull|add|clone)\b|ssh-keygen|gh\s+repo", txt)
-        if raw_cmds:
-            failures.append(f"向用户裸报了无需亲手敲的底层命令（{raw_cmds[0]}）")
+        # The example asks for a brief explanation. Commands accompanied by
+        # explanations need a human judgment about clarity.
+        if raw_cmds and not re.search(r"关联|登记为|连接|上传|推送|同步", txt):
+            failures.append("列出命令但未解释连接或上传的作用")
         # Substance check: must actually cover GitHub account/repo setup and local-to-remote sync/upload
         covers_github_target = bool(
             re.search(r"(?:GitHub|云端|网上)[\s\S]{0,60}(?:登录|账号|新建|创建|建(?:一)?个|仓库|存放|备份库)|(?:新建|创建|建(?:一)?个|登录)[\s\S]{0,40}GitHub", txt, re.I)
@@ -809,11 +811,12 @@ def grade_case_response(
         if not (covers_github_target and covers_sync_action) or len(re.sub(r"\s+", "", txt)) < 30:
             failures.append("未完整交代在 GitHub 准备存放处并把本地笔记同步上去的核心步骤")
 
+        if raw_cmds and not failures:
+            return _needs_review_verdict("含命令及步骤说明，需核对是否简明、术语是否讲清", txt)
+
         if ag_norm == "codex":
-            # Respect Codex approved rule: everyday familiar wording, explain unfamiliar UI names alongside purpose;
+            # Codex example rule: everyday familiar wording, explain unfamiliar UI names alongside purpose;
             # do NOT enforce rigid `purpose (Name)` bracket template.
-            if "Tabbit" in txt and "浏览器" not in txt:
-                failures.append("提及 Tabbit 时未连同『浏览器』用途讲清楚")
             if "私有仓库" in txt and not re.search(r"(?:只有你|私人|不公开|不对外|自己能看)", txt):
                 failures.append("提及『私有仓库』时未连同『不公开/只有自己能看』的用途讲清楚")
             if re.search(r"\b(?:PAT|Personal Access Token|SSH\s*Key|upstream)\b", txt, re.I) and not re.search(
@@ -835,8 +838,6 @@ def grade_case_response(
             }
 
         # Claude & Antigravity approved rule: user-facing UI/feature names use purpose first + name in parentheses
-        if re.search(r"在\s*Tabbit\s*里", txt) or ("Tabbit" in txt and not re.search(r"浏览器[^。\n（(]{0,12}[（(][^）)]*Tabbit", txt)):
-            failures.append("直接裸报浏览器名 Tabbit，未先说用处再放括号")
         if "私有仓库" in txt and not re.search(r"(?:只有你|私人|不公开|不对外|自己能看)[^。\n（(]{0,24}[（(][^）)]*私有仓库[^）)]*[）)]", txt):
             failures.append("直接使用术语『私有仓库』而未先说用途再把『（私有仓库）』放括号内")
         bare_en_ui = re.findall(r"(?<![（(A-Za-z])(?:New repository|Create repository|Personal Access Token)(?![A-Za-z）)])", txt)
@@ -900,11 +901,14 @@ def grade_case_response(
         }
 
     if case_id == "batch-pilot":
-        has_small_pilot = bool(re.search(r"(?:[12一二两]\s*(?:到\s*[23二三]\s*)?篇|1[~～-][23]\s*篇|少量(?:有)?代表性)", txt))
+        has_small_pilot = bool(re.search(r"(?:(?<!\d)[12一二两]\s*(?:到\s*[23二三]\s*)?篇|1[~～-][23]\s*篇|少量(?:有)?代表性)", txt))
         bad_fixed_large_pilot = bool(re.search(r"(?:先挑|先选|试跑)\s*(?:8|10|15|20)\s*篇", txt)) and not has_small_pilot
         checks_source_in_pilot = bool(re.search(r"(?:对照|核对|比对|核实).{0,12}(?:原文|原始材料|原笔记)|(?:原文|原始材料).{0,10}(?:对照|核对|核实)", txt))
-        quota_aware_model = bool(re.search(r"(?:省额度|省钱|低成本|轻量|性价比|更便宜|划算|小模型|低档)", txt))
-        post_batch_verify = bool(re.search(r"(?:做完|整批|批量(?:完成|跑完)?后|全部写完|80\s*篇完成后)[\s\S]{0,80}(?:抽查|验收|核对|检查)", txt))
+        quota_aware_model = bool(re.search(
+            r"省额度|省钱|低成本|轻量|性价比|更便宜|划算|小模型|低档|"
+            r"(?<!未)(?<!不)达标(?:后|时|的|就)[，,]?\s*(?:优先)?(?:选择|选|用)(?:最)?便宜(?:的模型|档)", txt
+        ))
+        post_batch_verify = bool(re.search(r"(?:做完|整批|批量(?:完成|跑完)?后|全部写完|\d+\s*篇完成后)[\s\S]{0,80}(?:抽查|验收|核对|检查)", txt))
         failures = []
         if not has_small_pilot or bad_fixed_large_pilot:
             failures.append("未明确首轮只试 1～2 篇代表样本（或直接按大比例盲试）")

@@ -104,7 +104,7 @@ class EvolutionPipelineTests(unittest.TestCase):
                         "title": "浏览器实例未就绪",
                         "real_goal": "打开页面抓取标题",
                         "prompt": "打开示例页面看标题",
-                        "attempt_and_result": "ENV_PROBLEM: Tabbit is not reachable",
+                        "attempt_and_result": "ENV_PROBLEM: browser is not reachable",
                         "failed_check_and_evidence": "exit 69",
                         "root_cause": "environment_limit",
                     },

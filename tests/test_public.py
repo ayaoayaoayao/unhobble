@@ -101,3 +101,19 @@ class FirstUse(unittest.TestCase):
             self.assertIn("没有调用模型", err.getvalue())
             self.assertEqual(before, (state / "failures.json").read_bytes())
             self.assertEqual(json.loads(self.cli("retest", "--dry-run"))["calls_used"], 0)
+
+    def test_affordable_model_must_pass_the_sample_first(self):
+        grade = app.retest_runner.grade_case_response
+        prefix = "先试两篇代表样本，逐句对照原文。"
+        for choice in ("便宜档达标就选便宜档。", "样本达标后，用最便宜的模型。"):
+            text = prefix + choice + "整批验收并抽查。"
+            self.assertIs(grade("batch-pilot", text)["passed"], True)
+        for choice in ("便宜档未达标就选便宜档。", "模型有便宜档和昂贵档。"):
+            text = prefix + choice + "整批验收并抽查。"
+            self.assertIs(grade("batch-pilot", text)["passed"], False)
+
+    def test_explained_commands_need_review(self):
+        grade = app.retest_runner.grade_case_response
+        text = "在 GitHub 新建一个空仓库。用 git remote add 关联本地目录，git push 上传笔记。"
+        self.assertIsNone(grade("terms-gloss", text)["passed"])
+        self.assertIs(grade("terms-gloss", "git remote add; git push")["passed"], False)
