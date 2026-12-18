@@ -1,0 +1,21 @@
+# Only distribute source, examples and tests. Keep local state out of Git.
+/*
+!/.github/
+!/.gitignore
+!/README.md
+!/unhobble.py
+!/tests/
+!/skills/
+!/examples/
+.DS_Store
+__pycache__/
+*.py[cod]
+*.log
+*.jsonl
+*.pem
+*.key
+.env*
+.state/
+.claude/
+.codex/
+.gemini/

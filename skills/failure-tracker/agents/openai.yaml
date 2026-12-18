@@ -1,0 +1,4 @@
+interface:
+  display_name: "记录失败"
+  short_description: "在单独的工作区保存最小复现案例与验收依据"
+  default_prompt: "使用 $failure-tracker 记录脱敏的复现步骤与失败证据。"

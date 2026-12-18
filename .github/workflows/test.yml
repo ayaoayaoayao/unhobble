@@ -1,0 +1,31 @@
+name: Offline checks
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Demo
+        run: python -B unhobble.py demo
+      - name: Portable tests
+        if: runner.os == 'Windows'
+        run: python -B -m unittest discover -s tests -p test_public.py -v
+      - name: Full tests including Unix symlinks
+        if: runner.os != 'Windows'
+        run: python -B -m unittest discover -s tests -v

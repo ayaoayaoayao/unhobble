@@ -1,0 +1,103 @@
+"""Portable first-use checks. No accounts or network needed."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import unhobble as app
+
+
+class FirstUse(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "work space"
+        app.initialize(self.home)
+
+    def cli(self, *args):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            rc = app.evolve_harness.main(["--home", str(self.home), *args])
+        self.assertEqual(rc, 0)
+        return buf.getvalue()
+
+    def test_no_unverified_passes_or_real_model_claims(self):
+        self.cli("bootstrap")
+        text = (self.home / ".state/IMPOSSIBLE.md").read_text(encoding="utf-8")
+        self.assertIn("待复测 5 题，已通过回归监控 0 题", text)
+        report = self.cli("report")
+        self.assertEqual(report.count("尚无复测结果"), 5)
+        self.assertNotIn("本机实际使用模型", report)
+        self.assertNotIn("单次发生", report)
+        self.assertFalse(json.loads(self.cli("cycle", "--dry-run"))["triggered"])
+
+    def test_no_overwrites_or_links(self):
+        with self.assertRaises(FileExistsError):
+            app.initialize(self.home)
+        self.assertFalse(any(f.is_symlink() for f in self.home.rglob("*")))
+        with patch.object(Path, "home", return_value=self.home), patch("sys.stderr", StringIO()):
+            with self.assertRaises(SystemExit):
+                self.cli("bootstrap")
+        self.assertFalse((self.home / ".state").exists())
+
+    def test_summary_keeps_local_values_private(self):
+        with patch("sys.argv", ["unhobble.py", "scan", "--json"]), patch.object(
+                Path, "home", return_value=self.home), redirect_stdout(StringIO()) as out:
+            app.main()
+        data = json.loads(out.getvalue())
+        self.assertGreaterEqual(len(data["rules"]), 3)
+        data["warnings"] = ["技能篇幅偏长 private-test", "检测到历史残留备份文件 private-test"]
+        summary = app.scan_harness.format_summary(data)
+        self.assertNotIn("private-test", summary)
+        self.assertNotIn(str(self.home), summary)
+        self.assertIn("技能篇幅偏长 1", summary)
+
+    def test_offline_demo_even_with_configured_adapter(self):
+        with patch("subprocess.run", side_effect=AssertionError("external call")), patch.dict(
+                os.environ, {"UNHOBBLE_ADAPTER": sys.executable}), redirect_stdout(StringIO()) as out:
+            app.demo()
+        self.assertIn("虚构", out.getvalue())
+        self.assertIn("批量前先试样本  原题通过，移除后通过 0/1", out.getvalue())
+        self.assertEqual(out.getvalue().count("精简候选"), 2)
+
+    def test_map_scope_and_signature(self):
+        rows = app.retest_runner.audit_rule_associations(self.home)
+        self.assertEqual(len(rows), 28)
+        self.assertTrue(all(r["ok"] for r in rows))
+        self.assertEqual([sum(r["agent"] == a for r in rows)
+                          for a in ("claude", "codex", "antigravity")], [12, 8, 8])
+        for cid, sig in app.retest_runner.CRITERIA_SIGNATURES.items():
+            import hashlib
+            criteria = app.retest_runner.resolve_case_materials(self.home, {"id": cid})["criteria_text"]
+            text = app.retest_runner._normalize_criteria_text(criteria)
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), sig)
+
+    def test_adapter_result_must_match_model(self):
+        call = app.retest_runner.run_isolated_prompt
+        args = (self.home, "codex", "sample?", "sample rules", "demo")
+        with patch.dict(os.environ, {"UNHOBBLE_ADAPTER": ""}):
+            self.assertFalse(call(*args)["ok"])
+        with patch.dict(os.environ, {"UNHOBBLE_ADAPTER": sys.executable}), patch(
+                "subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, '{"model":"wrong","response":"ok"}')
+            self.assertFalse(call(*args)["ok"])
+            run.return_value = subprocess.CompletedProcess([], 0, '{"model":"demo","response":"ok"}')
+            self.assertTrue(call(*args)["ok"])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["rules"], "sample rules")
+
+    def test_no_adapter_never_counts_as_a_trial(self):
+        self.cli("bootstrap")
+        state = self.home / ".state"
+        before = (state / "failures.json").read_bytes()
+        with patch.dict(os.environ, {"UNHOBBLE_ADAPTER": ""}), patch("sys.stderr", StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                self.cli("retest", "--agent", "codex", "--case", "backup-design-light")
+            self.assertIn("没有调用模型", err.getvalue())
+            self.assertEqual(before, (state / "failures.json").read_bytes())
+            self.assertEqual(json.loads(self.cli("retest", "--dry-run"))["calls_used"], 0)

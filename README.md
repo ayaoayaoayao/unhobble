@@ -1,0 +1,60 @@
+# Unhobble
+
+哪些规则还在帮忙，哪些可以精简？用同一道题比较有规则和去掉一条规则的回答，最后由你决定。支持 Claude Code、Codex 和 Antigravity 三套规则，分别记分。
+
+## 用一分钟试跑
+
+在项目根目录运行。只需 Python 3.9 或更新版本，无第三方依赖。Windows 可将 `python3` 换成 `py -3`。
+
+```sh
+python3 -B unhobble.py demo
+```
+
+演示模拟一次 Codex 模型更新。在虚构的展览资料任务中，拿掉「批量前先试样本」后，回答直接要求批量执行，建议保留该条。另两条连续两次通过，列为精简候选。演示使用临时目录，不读取你的账号，不调用模型。
+
+## 只读盘点自己的环境
+
+```sh
+python3 -B unhobble.py scan
+```
+
+默认仅显示统计和提示类别。想在本机定位问题可加 `--details` 或 `--json`。详细输出可能含本机路径、配置、命令和项目名称，请勿直接公开。技能篇幅和备份提示仅供检查。文件可读也不能证明客户端实际加载了它。
+
+## 如何读规则地图
+
+| 想查什么 | 从哪里看 |
+| --- | --- |
+| 三端的示例条款和会话规则 | [规则样例](examples/agent-rules/) |
+| 12 道示例题和验收标准 | [题库](examples/agent-rules/evals/) |
+| 哪一端对应哪条规则 | [规则地图 RULE_EVAL_CATALOG](skills/unhobble-audit/scripts/retest_runner.py) |
+| 哪些题可以做自动对照 | [对照逻辑](skills/unhobble-audit/scripts/auto_ablation.py) |
+
+地图有 28 个关联，Claude 12 个，另两端各 8 个。初始复测选 5 题，其中 3 题允许自动对照。涉及个人偏好、必须观察工具动作或无法唯一定位条款的题不自动精简。改了评分标准需复核，不能把重判当作模型进步。
+
+## 使用独立工作区
+
+以下命令在新目录初始化示例、建立基线、预览计划。不会安装技能、绑定系统定时任务或覆盖现有目录。
+
+```sh
+python3 -B unhobble.py init ../unhobble-lab
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab bootstrap
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab cycle --dry-run
+```
+
+初次打开有 5 道待测题，尚无通过记录。工作区里的三份规则副本、题库和 `models.json` 可编辑。请只用单独建立的测试目录。工作区下的 `.state/` 存放失败记录、模型基线和报告。预览会初始化本地记录，不调用回答程序。请勿提交工作区、历史会话或报告。
+
+### 可选的真实复测
+
+本版通过 `models.json` 读取你提供的模型标识。它不会自动读取已登录客户端或同步账号。用实际标识建立初始基线，更新对应标识后再运行 `cycle`。仅客户端版本变化无需编辑标识。
+
+仅在确定允许传递题目和规则并承担可能的调用费用时，将环境变量 `UNHOBBLE_ADAPTER` 指向自己信任的可执行程序绝对路径。它从标准输入接收 UTF-8 JSON，字段为 `agent`、`model`、`effort`、`prompt`、`rules`、`fixtures`。它应在独立会话中仅注入给定的规则，不继承日常规则，向标准输出返回实际使用的模型与回答，例如 `{"model":"codex-sample-v2","response":"示例答案"}`。程序拥有当前用户的运行权限，临时工作目录无法限制其网络或文件访问。仓库不附带账号连接程序。
+
+去掉预览命令的 `--dry-run` 即执行一轮。每轮最多 4 次调用，有剩余任务时再次运行同一命令续跑。符合条件的原题先通过才做对照。移除后失败建议保留，结果波动交人工复核。完成后查看工作区 `.state/reports/latest.md`。任何候选都不会自动写回规则。
+
+## 离线验收
+
+```sh
+python3 -B -m unittest discover -s tests -v
+```
+
+[手动测试工作流](.github/workflows/test.yml)在 macOS、Linux 上运行完整测试，Windows 上运行演示及跨平台用例。完整套件还包括 Unix 符号链接和权限场景。工作流无需模型账号，不包含真实客户端验收。

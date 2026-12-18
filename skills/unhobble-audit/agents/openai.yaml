@@ -1,0 +1,4 @@
+interface:
+  display_name: "Unhobble 巡检"
+  short_description: "只读盘点智能体环境，帮助判断哪些规则仍有价值"
+  default_prompt: "使用 $unhobble-audit 解读当前环境与规则复测证据。"
