@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from fixture_links import fixture_symlink
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "unhobble-audit"
 SCANNER_PATH = SKILL_DIR / "scripts" / "scan_harness.py"
@@ -31,7 +33,7 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
             (repo / 'CLAUDE.md').write_text('@common.md\n')
             (repo / 'common.md').write_text('repo\n')
             (home / '.claude').mkdir()
-            (home / '.claude/CLAUDE.md').symlink_to(repo / 'CLAUDE.md')
+            fixture_symlink(home / '.claude/CLAUDE.md', repo / 'CLAUDE.md')
             target = home / '.claude/common.md'
             target.write_text('home\n')
             real_stat = scan_harness.os.stat
@@ -124,7 +126,7 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
         (rules_repo / "GEMINI.md").write_text("# 协作\n- 条目一\n", encoding="utf-8")
         (rules_repo / "AGENTS.md").write_text("# 规范\n- 条目一\n", encoding="utf-8")
         (rules_repo / "rules" / "titles.md").write_text("# 标题\n- 条目一\n", encoding="utf-8")
-        (rules_repo / ".claude" / "rules" / "authoring.md").symlink_to("../../AGENTS.md")
+        fixture_symlink(rules_repo / ".claude" / "rules" / "authoring.md", "../../AGENTS.md")
         (rules_repo / "skills" / "demo-skill" / "SKILL.md").write_text("---\nname: demo-skill\n---\n", encoding="utf-8")
         (rules_repo / "hooks" / "custom_guard.py").write_text("# hook\n", encoding="utf-8")
         (rules_repo / "hooks" / "custom_guard_test.py").write_text("# test\n", encoding="utf-8")
@@ -135,8 +137,8 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
         (root / ".claude" / "rules").mkdir(parents=True)
         (root / ".claude" / "skills").mkdir(parents=True)
         (root / ".claude" / "common.md").write_text("# RTK\n- line1\n- line2\n", encoding="utf-8")
-        (root / ".claude" / "CLAUDE.md").symlink_to(rules_repo / "CLAUDE.md")
-        (root / ".claude" / "rules" / "titles.md").symlink_to(rules_repo / "rules" / "titles.md")
+        fixture_symlink(root / ".claude" / "CLAUDE.md", rules_repo / "CLAUDE.md")
+        fixture_symlink(root / ".claude" / "rules" / "titles.md", rules_repo / "rules" / "titles.md")
         (root / ".claude" / "rules" / ".DS_Store").write_bytes(b"\x00\x01")
         (root / ".claude" / "rules" / "scoped.md").write_text(
             "---\npaths:\n  - src/**/*.ts\n---\n# Scoped rule\n", encoding="utf-8"
@@ -175,7 +177,7 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
         (root / ".codex" / "skills").mkdir(parents=True)
         (root / ".codex" / "rules").mkdir(parents=True)
         (root / ".codex" / "rules" / "default.rules").write_text("# starlark\n", encoding="utf-8")
-        (root / ".codex" / "AGENTS.md").symlink_to(rules_repo / "CODEX.md")
+        fixture_symlink(root / ".codex" / "AGENTS.md", rules_repo / "CODEX.md")
         (root / ".codex" / "config.toml").write_text(
             'notify = [\n  "/usr/local/bin/notifier",\n  "turn-ended"\n] # inline comment\n'
             'model = "next-gen-model"\n'
@@ -206,7 +208,7 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        (root / ".gemini" / "GEMINI.md").symlink_to(rules_repo / "GEMINI.md")
+        fixture_symlink(root / ".gemini" / "GEMINI.md", rules_repo / "GEMINI.md")
         (root / ".agents" / "skills").mkdir(parents=True)
 
         bin_dir = root / ".local" / "bin"
@@ -244,7 +246,7 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
                 md = scan_harness.format_markdown(snap)
 
                 # Only ~/.claude-old should appear as a leftover backup warning
-                self.assertEqual(len(snap["warnings"]), 1)
+                self.assertEqual(len(snap["warnings"]), 1, snap["warnings"])
                 self.assertIn(".claude-old", snap["warnings"][0])
                 self.assertEqual(snap["linked_rule_repos"], [str(rules_repo.resolve())])
 
@@ -291,9 +293,9 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
             (rules_repo / "GEMINI.md").write_text(oversized, encoding="utf-8")
 
             broken_skill = home / ".agents" / "skills" / "broken-skill"
-            broken_skill.symlink_to(home / "nonexistent-target")
+            fixture_symlink(broken_skill, home / "nonexistent-target", target_is_directory=True)
             loop_rule = home / ".claude" / "rules" / "loop.md"
-            loop_rule.symlink_to(loop_rule)
+            fixture_symlink(loop_rule, loop_rule)
 
             # Codex memory_summary.md bloat vs generated MEMORY.md (generated should NOT warn)
             codex_mem = home / ".codex" / "memories"
@@ -309,7 +311,7 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
             real_stat = scan_harness.os.stat
 
             def fake_stat(p, *args, **kwargs):
-                if str(p).endswith(".claude/projects"):
+                if str(p) == str(claude_projects):
                     raise PermissionError(errno.EPERM, "Operation not permitted", str(p))
                 return real_stat(p, *args, **kwargs)
 
@@ -324,7 +326,7 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
             self.assertIn("memory_summary.md", joined)
             self.assertNotIn("MEMORY.md", joined)
             self.assertIn("permission_restricted", joined)
-            self.assertTrue(any(p.endswith(".claude/projects") for p in snap["restricted_paths"]))
+            self.assertIn(str(claude_projects), snap["restricted_paths"])
 
     def test_single_source_of_truth_skill_dedup_divergent_copy_and_leftover_backups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -336,8 +338,8 @@ class ScanHarnessAndSkillSpecTests(unittest.TestCase):
             (canonical_verbose / "SKILL.md").write_text(
                 "---\nname: shared-verbose\n---\n" + ("line\n" * 160), encoding="utf-8"
             )
-            (home / ".agents" / "skills" / "shared-verbose").symlink_to(canonical_verbose)
-            (home / ".claude" / "skills" / "shared-verbose").symlink_to(canonical_verbose)
+            fixture_symlink(home / ".agents" / "skills" / "shared-verbose", canonical_verbose, target_is_directory=True)
+            fixture_symlink(home / ".claude" / "skills" / "shared-verbose", canonical_verbose, target_is_directory=True)
 
             dup_a = home / ".agents" / "skills" / "copied-skill"
             dup_b = home / ".codex" / "skills" / "copied-skill"

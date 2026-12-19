@@ -59,7 +59,7 @@ python3 -B -m unittest discover -s tests -v
 
 推送到 `main` 时，[离线检查](.github/workflows/test.yml)自动运行。仅改根目录的 `README.md` 或 `.gitignore` 时跳过。技能、示例题和判据中的 Markdown 变更仍会触发检查。也可在 GitHub Actions 中手动运行 Offline checks。
 
-三个平台都运行演示。Linux、macOS 运行完整测试，包含 Unix 符号链接和权限场景。Windows 运行跨平台用例。检查无需模型账号，不包含真实客户端验收。
+Linux、macOS 和 Windows 都运行演示，并用同一条命令发现全部测试。若临时目录不支持创建所需的符号链接或缺少相应权限，仅跳过依赖该链接的用例，日志会注明原因。检查无需模型账号，不包含真实客户端验收。
 
 ## 复用核心
 

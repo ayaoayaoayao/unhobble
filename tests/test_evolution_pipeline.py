@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from fixture_links import fixture_symlink
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "unhobble-audit" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -405,7 +407,7 @@ class EvolutionPipelineTests(unittest.TestCase):
         ):
             link_p = home / rel
             link_p.parent.mkdir(parents=True, exist_ok=True)
-            link_p.symlink_to(rules_repo / target_name)
+            fixture_symlink(link_p, rules_repo / target_name)
         return rules_repo
 
     def test_unified_graders_short_recommendation_empty_talk_agent_differences_and_needs_review(self) -> None:
@@ -494,7 +496,7 @@ class EvolutionPipelineTests(unittest.TestCase):
             )
             session = home / ".claude/rules/session-titles.md"
             session.parent.mkdir()
-            session.symlink_to(repo / "session-titles.md")
+            fixture_symlink(session, repo / "session-titles.md")
             names = ["multipage-delegate", "small-lookup-self", "find-old-session",
                      "title-thing-name", "simple-choice-text"]
             agents = list(failure_store.VALID_AGENTS)

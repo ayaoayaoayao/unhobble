@@ -29,9 +29,5 @@ jobs:
           python-version: "3.12"
       - name: Demo
         run: python -B unhobble.py demo
-      - name: Portable tests
-        if: runner.os == 'Windows'
-        run: python -B -m unittest discover -s tests -p test_public.py -v
-      - name: Full tests including Unix symlinks
-        if: runner.os != 'Windows'
+      - name: Run all available tests
         run: python -B -m unittest discover -s tests -v
