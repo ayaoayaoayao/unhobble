@@ -26,7 +26,7 @@ python3 -B unhobble.py scan
 | --- | --- |
 | 三端的示例条款和会话规则 | [规则样例](examples/agent-rules/) |
 | 12 道示例题和验收标准 | [题库](examples/agent-rules/evals/) |
-| 哪一端对应哪条规则 | [规则地图 RULE_EVAL_CATALOG](skills/unhobble-audit/scripts/retest_runner.py) |
+| 哪一端对应哪条规则 | [示例规则地图 RULE_EVAL_CATALOG](skills/unhobble-audit/scripts/example_profile.py) |
 | 哪些题可以做自动对照 | [对照逻辑](skills/unhobble-audit/scripts/auto_ablation.py) |
 
 地图有 28 个关联，Claude 12 个，另两端各 8 个。初始复测选 5 题，其中 3 题允许自动对照。涉及个人偏好、必须观察工具动作或无法唯一定位条款的题不自动精简。改了评分标准需复核，不能把重判当作模型进步。
@@ -58,3 +58,9 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 [手动测试工作流](.github/workflows/test.yml)在 macOS、Linux 上运行完整测试，Windows 上运行演示及跨平台用例。完整套件还包括 Unix 符号链接和权限场景。工作流无需模型账号，不包含真实客户端验收。
+
+## 复用核心
+
+[示例配置](skills/unhobble-audit/scripts/example_profile.py)负责工作区、规则地图、题目来源和回答程序。复测、判分、证据复用和对照由同一套代码处理。
+
+使用独立宿主时，先把固定版本的 `skills/unhobble-audit/scripts` 加入模块搜索路径，在导入复测模块前调用 `unhobble_runtime.bind(profile)`。每个进程只绑定一份配置。配置拥有进程权限，请仅在自己的启动入口显式加载可信代码。普通用户沿用上面的命令即可。

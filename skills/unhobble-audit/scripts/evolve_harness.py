@@ -30,6 +30,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import failure_store  # noqa: E402
 import retest_runner  # noqa: E402
+from unhobble_runtime import get_profile
+
+profile = get_profile()
 
 
 def _parse_sim_overrides(items: list[str] | None) -> dict[str, str]:
@@ -116,7 +119,7 @@ def generate_six_question_report(
                         f"跨轮共追加 {comparison['total_calls']} 次调用。"
                         "只在临时副本中移除目标条款。个人偏好、授权和安全边界不参与自动精简。"
                     )
-                    lines.append("- 无规则连续通过只列为候选。规则保持原样，由使用者决定是否修改。")
+                    lines.append(f"- 无规则连续通过只列为候选。规则保持原样，由{profile.DECISION_OWNER}决定是否修改。")
                 else:
                     lines.append("- 本次没有符合自动对照条件的项目。")
         lines.append("")
@@ -190,7 +193,7 @@ def generate_six_question_report(
             lines.append(f"  - 保留最有力依据：{ab['keep_rationale']}")
             lines.append(f"  - 改变建议的条件：{ab['drop_rationale']}")
             lines.append(f"  - 建议：**{ab['recommendation']}**")
-    lines.append("- 复测只提供证据，规则由使用者决定是否修改。")
+    lines.append("- " + profile.REPORT_REMINDER)
     lines.append("")
 
     # Q3: 哪些规则已经被模型原生能力覆盖？
@@ -371,7 +374,7 @@ def _save_verified_agent_baselines(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Multi-agent failure tracker, retester, and rule evolution engine.")
-    parser.add_argument("--home", type=Path, required=True, help="Dedicated workspace (not your home directory)")
+    profile.add_workspace_arguments(parser)
     parser.add_argument("--no-sync-md", action="store_true", help="Do not touch IMPOSSIBLE.md during this call")
 
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -427,13 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("resume", help="Resume unattended cycle")
 
     args = parser.parse_args(argv)
-    home = args.home.expanduser().resolve()
-    if home == Path.home().resolve() or not (home / "models.json").is_file():
-        parser.error("请选择包含 models.json 的独立工作区，不能使用用户主目录。")
-    state_dir = failure_store.default_state_dir(home)
-    if state_dir.is_symlink() or state_dir.resolve().parent != home:
-        parser.error("工作区的 .state 不能指向其他目录。")
-    imp_md = None if args.no_sync_md else state_dir / "IMPOSSIBLE.md"
+    home, state_dir, imp_md = profile.resolve_workspace(args, parser)
 
     def require_adapter():
         if not retest_runner.configured_adapter():

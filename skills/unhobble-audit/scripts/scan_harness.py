@@ -1256,14 +1256,14 @@ def format_summary(snapshot: dict) -> str:
     )
 
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Dynamically scan local multi-agent harness.")
     parser.add_argument("--home", type=Path, required=True, help="Explicit directory to inspect")
     parser.add_argument("--project", type=Path, action="append", default=[], help="Optional project path to inspect")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--json", action="store_true", help="Detailed local JSON (may contain private data)")
     mode.add_argument("--details", action="store_true", help="Detailed local Markdown (may contain private data)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not args.home.is_dir():
         parser.error("请指定存在的目录。")

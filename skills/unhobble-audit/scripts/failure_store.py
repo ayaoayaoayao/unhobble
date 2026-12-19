@@ -26,6 +26,9 @@ import tempfile
 from typing import Any, Iterator
 
 import scan_harness
+from unhobble_runtime import get_profile
+
+profile = get_profile()
 
 SCHEMA_VERSION = 1
 MAX_PROMPT_CHARS = 600
@@ -155,8 +158,7 @@ def today_str() -> str:
     return dt.datetime.now().strftime("%Y-%m-%d")
 
 
-def default_state_dir(home: Path) -> Path:
-    return home / ".state"
+default_state_dir = profile.default_state_dir
 
 
 def assert_allowed_write_path(
@@ -359,25 +361,12 @@ def bootstrap_default_cases(
     state_dir: Path,
     impossible_md: Path | None = None,
 ) -> dict[str, Any]:
-    """Initialize synthetic cases without recording any historical verdicts."""
-    fixtures = Path(__file__).resolve().parents[3] / "examples" / "agent-rules" / "evals"
+    """Seed the active profile only when the ledger is empty."""
     with state_lock(state_dir):
         store = load_failures(state_dir)
         if store["cases"]:
             return store
-        for cid in ("terms-gloss", "visual-decision", "problem-definition",
-                    "batch-pilot", "backup-design-light"):
-            folder = fixtures / cid
-            prompt = (folder / "prompt.md").read_text(encoding="utf-8").strip()
-            criteria = (folder / "graders/criteria.md").read_text(encoding="utf-8").strip()
-            store["cases"].append({
-                "id": cid, "eval_case": cid, "title": "示例 · " + cid,
-                "fingerprint": compute_fingerprint(cid, prompt, "", ""),
-                "real_goal": criteria, "prompt": prompt, "criteria_text": criteria,
-                "safe_to_replay": True, "is_regression_canary": cid != "terms-gloss",
-                "agent_status": {ag: "untested" for ag in VALID_AGENTS},
-                "occurrences": 0, "history": [], "retest_history": [],
-            })
+        profile.seed(store, state_dir, impossible_md)
         atomic_write_json(state_dir / "failures.json", store, state_dir=state_dir)
         if impossible_md is not None:
             render_impossible_md(state_dir, impossible_md)
@@ -665,7 +654,7 @@ def render_impossible_md(state_dir: Path, impossible_md: Path) -> str:
         "",
         f"**{today_str()} · 待攻克/待复测 {open_cnt} 题，已通过回归监控 {len(canary_or_resolved)} 题{headline_extra}**",
         "",
-        "本清单由 `unhobble` 从单一结构化台账（`.state/failures.json`）自动脱敏渲染。一次失败只代表当时的模型、提示与环境结果；复测优先沿用原题与原检查，改进提示或检查后的对照结果单独记录，不混算为模型能力提升。",
+        f"本清单由 `unhobble` 从单一结构化台账（`{profile.STATE_LABEL}`）自动脱敏渲染。一次失败只代表当时的模型、提示与环境结果；复测优先沿用原题与原检查，改进提示或检查后的对照结果单独记录，不混算为模型能力提升。",
         "",
     ]
 
@@ -695,7 +684,7 @@ def render_impossible_md(state_dir: Path, impossible_md: Path) -> str:
 
     visible_env = [
         i for i in (env_store.get("issues") or [])
-        if int(i.get("occurrences", 1)) >= 2
+        if int(i.get("occurrences", 1)) >= 2 or i.get("id") in profile.PINNED_ISSUES
     ]
     if visible_env:
         lines.extend(["## 环境与测试条件问题（单独归类，不计入模型能力失败）", ""])
@@ -799,6 +788,10 @@ def harvest_native_signals(
         for jf in sorted(claude_projects.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)[:40]:
             candidate_files.append(("claude_jsonl", jf))
 
+    env_log = profile.environment_log(home)
+    if env_log is not None and env_log.is_file():
+        candidate_files.append(("environment_log", env_log))
+
     # 2. Codex session rollouts
     codex_sessions = home / ".codex" / "sessions"
     if codex_sessions.exists():
@@ -886,6 +879,13 @@ def harvest_native_signals(
                 env_recorded += 1
             else:
                 dropped += 1
+
+        elif kind == "environment_log":
+            for record in profile.environment_records(raw_text):
+                res = record_failure(record, state_dir=state_dir, impossible_md=impossible_md,
+                                     sync_markdown=False)
+                if res["action"] == "recorded_environment":
+                    env_recorded += 1
 
         elif kind in ("claude_jsonl", "codex_jsonl", "agy_jsonl", "generic_jsonl"):
             agent_name = (

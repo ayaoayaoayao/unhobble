@@ -107,7 +107,7 @@ def _trial(job, home, env, inputs):
             job.update(classification="still_necessary", recommendation="这次移除后未达标，建议保留。")
     elif len(job["trials"]) >= runner.STABILITY_REQUIRED_PASSES:
         job.update(classification="native_covered_candidate",
-                   recommendation="仅列为该端精简候选，其他任务仍可能依赖这条规则。由使用者决定。")
+                   recommendation=f"仅列为该端精简候选，其他任务仍可能依赖这条规则。由{runner.profile.DECISION_OWNER}决定。")
 
 
 def advance(home: Path, store: dict, detection: dict, results: list, previous: dict, budget: int) -> dict:
