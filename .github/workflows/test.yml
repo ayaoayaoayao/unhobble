@@ -1,6 +1,12 @@
 name: Offline checks
 "on":
   workflow_dispatch:
+  push:
+    branches: [main]
+    # Markdown under skills/ and examples/ is input to the checks.
+    paths-ignore:
+      - README.md
+      - .gitignore
 permissions:
   contents: read
 jobs:

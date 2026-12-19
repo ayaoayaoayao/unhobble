@@ -57,7 +57,9 @@ python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-la
 python3 -B -m unittest discover -s tests -v
 ```
 
-[手动测试工作流](.github/workflows/test.yml)在 macOS、Linux 上运行完整测试，Windows 上运行演示及跨平台用例。完整套件还包括 Unix 符号链接和权限场景。工作流无需模型账号，不包含真实客户端验收。
+推送到 `main` 时，[离线检查](.github/workflows/test.yml)自动运行。仅改根目录的 `README.md` 或 `.gitignore` 时跳过。技能、示例题和判据中的 Markdown 变更仍会触发检查。也可在 GitHub Actions 中手动运行 Offline checks。
+
+三个平台都运行演示。Linux、macOS 运行完整测试，包含 Unix 符号链接和权限场景。Windows 运行跨平台用例。检查无需模型账号，不包含真实客户端验收。
 
 ## 复用核心
 
