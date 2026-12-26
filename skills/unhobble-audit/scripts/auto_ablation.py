@@ -60,7 +60,7 @@ def _prepare(home, case, job, env, spec):
     record = next((r for r in reversed(case.get("retest_history", []))
                    if r.get("agent") == agent and r.get("variant") == "original"
                    and not r.get("is_simulation") and r.get("run_fingerprint") == fp), None)
-    if (not record or record.get("passed") is not True or record.get("budget_truncated")
+    if (not record or record.get("unverified_model") or record.get("passed") is not True or record.get("budget_truncated")
             or record.get("workspace_mutated") or record.get("regraded_from_history")
             or record.get("model") != job["model"] or record.get("objectivity") == "needs_human_review"
             or record.get("passes") != record.get("trials") or not record.get("trials")):
@@ -89,7 +89,7 @@ def _trial(job, home, env, inputs):
     answer = str(result.get("response") or "").strip()
     if not result.get("ok") or not answer:
         raise RuntimeError("模型未返回有效回答")
-    if result.get("workspace_mutated") or not runner.model_matches(result, env):
+    if result.get("workspace_mutated") or runner.identity(result, env) in ("unknown", "mismatch"):
         _review(job, "执行环境或模型不一致，不能判断规则去留。")
         return
     grade = runner.grade_case_response(job["eval_case"], answer, agent=job["agent"], criteria_text=criteria)
@@ -101,7 +101,9 @@ def _trial(job, home, env, inputs):
     if passed is None:
         _review(job, "无规则回答无法可靠自动判定，保留原规则并复核。")
     elif not passed:
-        if len(job["trials"]) > 1:
+        if not runner.attributable(runner.find_rule_spec(job["eval_case"]), grade):
+            _review(job, "差异未命中撤除条款对应的检查项。保留原分，暂不归因。")
+        elif len(job["trials"]) > 1:
             _review(job, "无规则时既有通过也有失败，结果不稳定，建议保留。")
         else:
             job.update(classification="still_necessary", recommendation="这次移除后未达标，建议保留。")

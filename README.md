@@ -41,7 +41,7 @@ python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-la
 python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab cycle --dry-run
 ```
 
-初次打开有 5 道待测题，尚无通过记录。工作区里的三份规则副本、题库和 `models.json` 可编辑。请只用单独建立的测试目录。工作区下的 `.state/` 存放失败记录、模型基线和报告。预览会初始化本地记录，不调用回答程序。请勿提交工作区、历史会话或报告。
+初次打开有 5 道待测题，尚无通过记录。工作区里的三份规则副本、题库和 `models.json` 可编辑。请只用单独建立的测试目录。工作区下的 `.state/` 存放失败记录、模型基线和报告。在 `models.json` 只保留启用端。预览不调用回答程序，也不写入台账。请勿提交工作区、历史会话或报告。
 
 ### 可选的真实复测
 
@@ -49,7 +49,9 @@ python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-la
 
 仅在确定允许传递题目和规则并承担可能的调用费用时，将环境变量 `UNHOBBLE_ADAPTER` 指向自己信任的可执行程序绝对路径。它从标准输入接收 UTF-8 JSON，字段为 `agent`、`model`、`effort`、`prompt`、`rules`、`fixtures`。它应在独立会话中仅注入给定的规则，不继承日常规则，向标准输出返回实际使用的模型与回答，例如 `{"model":"codex-sample-v2","response":"示例答案"}`。程序拥有当前用户的运行权限，临时工作目录无法限制其网络或文件访问。仓库不附带账号连接程序。
 
-去掉预览命令的 `--dry-run` 即执行一轮。每轮最多 4 次调用，有剩余任务时再次运行同一命令续跑。符合条件的原题先通过才做对照。移除后失败建议保留，结果波动交人工复核。完成后查看工作区 `.state/reports/latest.md`。任何候选都不会自动写回规则。
+去掉预览命令的 `--dry-run` 即执行一轮。每轮最多 4 次调用，有剩余任务时再次运行同一命令续跑。符合条件的原题先通过才做对照。只有目标检查项发生相应变化才提供条款建议。其余差异保留原分，交人工复核。完成后查看工作区 `.state/reports/latest.md`。任何候选都不会自动写回规则。
+
+自动报告按轮次保存在 `.state/reports/`，普通汇总写入 `manual.md`。部分完成时可查带时间的 `progress.json`。原生日志只建立候选索引，正式入账需明确核实。台账损坏时保留原件，恢复有效副本后再继续。
 
 ## 离线验收
 

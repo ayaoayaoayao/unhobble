@@ -435,13 +435,24 @@ def seed(store, state_dir, impossible_md):
         })
 
 
+def enabled_agents(home):
+    from failure_store import VALID_AGENTS
+    path = home / "models.json"
+    if home == Path.home() or not path.is_file():
+        return VALID_AGENTS
+    models = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(models, dict) or set(models) - set(VALID_AGENTS):
+        raise ValueError("Invalid models.json")
+    return tuple(a for a in VALID_AGENTS if a in models)
+
+
 def collect_agent_environment(home: Path) -> dict[str, dict[str, Any]]:
     """Read explicit model identifiers from the isolated workspace."""
     import failure_store
     from retest_runner import normalize_model_key
     models = json.loads((home / "models.json").read_text(encoding="utf-8"))
     result = {}
-    for agent in failure_store.VALID_AGENTS:
+    for agent in enabled_agents(home):
         model = models.get(agent) if isinstance(models, dict) else None
         if not isinstance(model, str) or not model.strip():
             raise ValueError(f"Invalid model for {agent}")

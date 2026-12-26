@@ -58,8 +58,12 @@ def generate_six_question_report(
 ) -> str:
     """Build the Section-5 six-question rule improvement report without modifying any rules."""
     store = failure_store.load_failures(state_dir)
-    env_store = failure_store.load_env_issues(state_dir)
-    cases = store.get("cases") or []
+    try:
+        env_store = failure_store.load_env_issues(state_dir)
+    except (ValueError, OSError):
+        env_store = {"issues": [], "unreadable": True}
+    enabled = failure_store.enabled_agents(home)
+    cases = list(failure_store.scoped_cases(store.get("cases") or [], enabled))
     is_sim = bool((change_info or {}).get("is_simulation") or (retest_summary or {}).get("is_simulation"))
 
     from_cache = ablation_findings is None
@@ -77,6 +81,9 @@ def generate_six_question_report(
         cache_name = "latest_auto_ablations.json" if cycle_id else "latest_ablations.json"
         try:
             with failure_store.state_lock(state_dir):
+                if cycle_id:
+                    failure_store.atomic_write_json(state_dir / "reports" / f"{cycle_id}.comparisons.json",
+                                                    ablation_findings, state_dir)
                 failure_store.atomic_write_json(state_dir / cache_name, ablation_findings, state_dir)
         except OSError:
             if not cycle_id:
@@ -92,6 +99,8 @@ def generate_six_question_report(
         f"- 生成时间：`{failure_store.now_iso()}`",
         f"- 运行性质：{mode_banner}",
     ]
+    if env_store.get("unreadable"):
+        lines.append("- 环境记录不可读，相关结论待核实。")
     if from_cache and ablation_findings:
         lines.append("- 下文的有无规则对照来自历史记录，本轮未重新验证这些结论。")
     if cycle_id:
@@ -100,9 +109,9 @@ def generate_six_question_report(
 
     if change_info:
         lines.append("## 零、三家模型与客户端变更判别")
-        for ag in failure_store.VALID_AGENTS:
+        for ag in enabled:
             info = (change_info.get("per_agent") or {}).get(ag) or {}
-            lines.append(f"- **{failure_store.AGENT_LABELS[ag]}**：{info.get('summary', '无记录')}")
+            lines.append(f"- **{failure_store.AGENT_LABELS[ag]}**：{info.get('summary', '暂不可用，本轮未核实')}")
         if retest_summary:
             regraded_n = int(retest_summary.get("regraded_count", 0))
             extra_regrade = f"，离线复判旧证据 `{regraded_n}` 项" if regraded_n else ""
@@ -135,12 +144,12 @@ def generate_six_question_report(
         ast = c.get("agent_status") or {}
         per_ag_desc = [
             f"{failure_store.AGENT_LABELS[a]}={failure_store.STATUS_LABELS.get(ast.get(a, 'untested'), ast.get(a, 'untested'))}"
-            for a in failure_store.VALID_AGENTS
+            for a in ast
         ]
         joined_st = "，".join(per_ag_desc) or "待测"
         vals = set(ast.values())
         retests = c.get("retest_history") or []
-        ref_pass = any(not r.get("is_simulation") and r.get("variant") == "refined_prompt" and r.get("passed") is True for r in retests)
+        ref_pass = any(ast.get(r.get("agent")) == "open" and not r.get("is_simulation") and r.get("variant") == "refined_prompt" and r.get("passed") is True for r in retests)
         orig_open = "open" in vals
         ref_note = "（注：改明确提示后可通过，属提示敏感而非模型硬能力上限）" if (orig_open and ref_pass) else ""
 
@@ -180,6 +189,10 @@ def generate_six_question_report(
     # Index ablations by classification
     ab_by_cls: dict[str, list[dict[str, Any]]] = {}
     for ab in ablation_findings or []:
+        if ab.get("agent") not in enabled:
+            continue
+        if from_cache and not ab.get("attribution_checked"):
+            ab = dict(ab, classification="needs_review", gap="历史对照缺少逐项归因，暂不用于规则取舍。")
         ab_by_cls.setdefault(ab.get("classification", "inconclusive"), []).append(ab)
 
     # Q2: 哪些规则仍然必要？
@@ -207,7 +220,7 @@ def generate_six_question_report(
                 lines.append(f"  - 原题通过 {ab['with_trials']} 次，移除条款后连续通过 {len(ab['trials'])} 次。")
             lines.append(f"  - 独立核验证据：{ab.get('without_evidence', '')}")
             lines.append(f"  - 反例与保留依据：{ab['keep_rationale']}（单次或单端通过尚不足以代表三端所有边缘场景）")
-            lines.append(f"  - 改变建议的条件：三端新模型均稳定无规则达标时可精简；若任一端出现退步则维持保留。")
+            lines.append(f"  - 改变建议的条件：适用端均稳定无规则达标时可精简；若任一端出现退步则维持保留。")
             lines.append(f"  - 建议：**{ab['recommendation']}**")
     else:
         lines.append("- 暂无证据充分的精简候选，建议保持现状。")
@@ -286,21 +299,17 @@ def generate_six_question_report(
             if is_sim:
                 failure_store.atomic_write_text(reports_dir / "latest-simulation.md", report_md, state_dir=state_dir)
             else:
-                dated = reports_dir / f"{failure_store.today_str()}.md"
-                failure_store.atomic_write_text(dated, report_md, state_dir=state_dir)
-                failure_store.atomic_write_text(reports_dir / "latest.md", report_md, state_dir=state_dir)
+                if cycle_id:
+                    failure_store.atomic_write_text(reports_dir / f"{cycle_id}.md", report_md, state_dir)
+                    failure_store.atomic_write_text(reports_dir / "latest.md", report_md, state_dir)
+                else:
+                    failure_store.atomic_write_text(reports_dir / "manual.md", report_md, state_dir)
     return report_md
 
 
 def _load_cycle_state(state_dir: Path) -> dict[str, Any]:
     meta_file = state_dir / "cycle_state.json"
-    if not meta_file.exists():
-        return {}
-    try:
-        data = json.loads(meta_file.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except ValueError:
-        return {}
+    return failure_store.read_state(meta_file, "last_summary", dict, {})
 
 
 def _is_monthly_supplement_due(state_dir: Path) -> bool:
@@ -353,14 +362,7 @@ def _save_verified_agent_baselines(
     if not verified_agents:
         return
     mpath = state_dir / "model_state.json"
-    existing_agents: dict[str, Any] = {}
-    if mpath.exists():
-        try:
-            loaded = json.loads(mpath.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("agents"), dict):
-                existing_agents = dict(loaded["agents"])
-        except ValueError:
-            existing_agents = {}
+    existing_agents = failure_store.read_state(mpath, "agents", dict, {"agents": {}})["agents"]
     for ag in verified_agents:
         if ag in current_env:
             existing_agents[ag] = current_env[ag]
@@ -383,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rec = sub.add_parser("record", help="Record a failure from Claude Code, Codex, or Antigravity")
     p_rec.add_argument("--stdin-json", action="store_true", help="Read JSON payload from stdin")
-    p_rec.add_argument("--agent", default="claude", help="claude | codex | antigravity")
+    p_rec.add_argument("--agent", choices=failure_store.VALID_AGENTS, help="claude | codex | antigravity")
     p_rec.add_argument("--client-version", default="", help="Client version string")
     p_rec.add_argument("--model", default="", help="Model slug/name")
     p_rec.add_argument("--settings", default="default", help="Effort / sandbox / mode settings")
@@ -432,6 +434,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     home, state_dir, imp_md = profile.resolve_workspace(args, parser)
 
+    enabled = failure_store.enabled_agents(home)
+    if args.cmd in ("retest", "ablate") and set(args.agent) - set(enabled):
+        parser.error("目标端已停用")
+    if args.cmd == "record" and not args.stdin_json and not args.agent:
+        parser.error("记录需明确指定来源端")
+
     def require_adapter():
         if not retest_runner.configured_adapter():
             parser.error("未配置可执行的 UNHOBBLE_ADAPTER。没有调用模型。可先运行 demo 或用 --dry-run 预览复测。")
@@ -451,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "bootstrap":
-        store = failure_store.bootstrap_default_cases(state_dir, impossible_md=imp_md)
+        store = failure_store.bootstrap_default_cases(state_dir, impossible_md=imp_md, home=home)
         harv = failure_store.harvest_native_signals(home, state_dir, impossible_md=imp_md, prime_only_if_uninitialized=True)
         env_now = retest_runner.collect_agent_environment(home)
         det = retest_runner.detect_model_changes(env_now, state_dir, persist_baseline_if_missing=True)
@@ -506,10 +514,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "retest":
-        failure_store.bootstrap_default_cases(state_dir, impossible_md=None)
+        if not args.dry_run:
+            failure_store.bootstrap_default_cases(state_dir, impossible_md=None)
         store = failure_store.load_failures(state_dir)
+        if args.dry_run and not (state_dir / "failures.json").exists():
+            profile.seed(store, None, None)
         env_now = retest_runner.collect_agent_environment(home)
-        targets = args.agent or list(failure_store.VALID_AGENTS)
+        targets = args.agent or list(enabled)
         plan = retest_runner.select_cases_for_retest(
             store,
             env_now,
@@ -542,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
         findings = retest_runner.run_rule_ablation(
             home=home,
             rule_ids=args.rule or None,
-            agents=args.agent or ["claude"],
+            agents=args.agent or None,
             max_pairs=args.max_pairs,
             state_dir=state_dir,
             force_rerun=args.force,
@@ -552,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "report":
-        failure_store.bootstrap_default_cases(state_dir, impossible_md=None)
+        failure_store.bootstrap_default_cases(state_dir, impossible_md=None, home=home)
         env_now = retest_runner.collect_agent_environment(home)
         det = retest_runner.detect_model_changes(env_now, state_dir, persist_baseline_if_missing=False)
         md = generate_six_question_report(home, state_dir, change_info=det, persist=True)
@@ -571,28 +582,34 @@ def main(argv: list[str] | None = None) -> int:
             }, ensure_ascii=False))
             return 0
 
-        failure_store.bootstrap_default_cases(state_dir, impossible_md=imp_md)
+        if not args.dry_run:
+            failure_store.bootstrap_default_cases(state_dir, impossible_md=imp_md, home=home)
         if not 1 <= args.max_calls <= retest_runner.DEFAULT_MAX_CALLS_PER_RUN:
             raise ValueError("本轮调用预算必须在 1 至 4 之间")
         sim_map = _parse_sim_overrides(args.simulate_model)
         is_sim = bool(sim_map)
 
         harv = {"primed": False, "recorded": 0, "environment": 0, "dropped": 0}
-        if not is_sim:
-            harv = failure_store.harvest_native_signals(home, state_dir, impossible_md=imp_md)
+        if not is_sim and not args.dry_run:
+            try:
+                harv = failure_store.harvest_native_signals(home, state_dir, impossible_md=imp_md)
+            except (ValueError, OSError, TypeError):
+                harv = {"warning": "采集不可用，已保留原进度"}
 
         env_now = retest_runner.collect_agent_environment(home)
         det = retest_runner.detect_model_changes(
             env_now,
             state_dir,
             simulate_overrides=sim_map or None,
-            persist_baseline_if_missing=not is_sim,
+            persist_baseline_if_missing=not is_sim and not args.dry_run,
         )
 
+        available = [a for a in enabled if a in env_now and env_now[a].get("available", True)]
+        unavailable = [a for a in enabled if a not in available]
         cycle_meta = _load_cycle_state(state_dir)
         queue_meta = (cycle_meta.get("retest_queue") or {}) if not is_sim else {}
         prev_pending_agents = [
-            a for a in (queue_meta.get("pending_agents") or []) if a in failure_store.VALID_AGENTS
+            a for a in (queue_meta.get("pending_agents") or []) if a in available
         ]
         prev_monthly_active = bool(queue_meta.get("monthly_active", False))
         cursor_after = queue_meta.get("cursor_after")
@@ -601,18 +618,20 @@ def main(argv: list[str] | None = None) -> int:
 
         monthly_due = args.force_monthly or (not is_sim and (prev_monthly_active or _is_monthly_supplement_due(state_dir)))
         target_agents: list[str] = []
-        for ag in list(det["trigger_agents"]) + prev_pending_agents + (list(failure_store.VALID_AGENTS) if monthly_due else []):
-            if ag in failure_store.VALID_AGENTS and ag not in target_agents:
+        for ag in list(det["trigger_agents"]) + prev_pending_agents + (available if monthly_due else []):
+            if ag in available and ag not in target_agents:
                 target_agents.append(ag)
 
         # Also check if any already-tested agent has offline-regradable items due to criteria change
         store = failure_store.load_failures(state_dir)
+        if args.dry_run and not (state_dir / "failures.json").exists():
+            profile.seed(store, None, None)
         regrade_only = not target_agents and not is_sim
         if regrade_only:
             regrade_probe = retest_runner.select_cases_for_retest(
                 store,
                 det["effective_env"],
-                target_agents=list(failure_store.VALID_AGENTS),
+                target_agents=available,
                 home=home,
                 monthly_supplement=False,
                 confirm_repeats=args.confirm_repeats,
@@ -650,7 +669,12 @@ def main(argv: list[str] | None = None) -> int:
         comparisons = queue_meta.get("comparisons") or {}
         if not isinstance(comparisons, dict):
             comparisons = {}
-        resume_comparisons = bool(comparisons.get("remaining"))
+        # Drop inactive work from scheduling only. Completed observations stay in the ledger.
+        jobs = {k: j for k, j in comparisons.get("jobs", {}).items() if j["agent"] in available}
+        comparisons = dict(comparisons, jobs=jobs, changes={a: v for a, v in
+                           comparisons.get("changes", {}).items() if a in available})
+        comparisons["remaining"] = sum("classification" not in j for j in jobs.values())
+        resume_comparisons = bool(comparisons["remaining"])
         if (not target_agents or not plan) and not resume_comparisons:
             if target_agents and not plan and not active_blocked and not is_sim and not args.dry_run:
                 _save_verified_agent_baselines(env_now, state_dir, target_agents)
@@ -663,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
                 "report_ready": False,
                 "reason": idle_reason,
                 "blocked_count": len(active_blocked),
+                "unavailable": unavailable,
                 "is_simulation": is_sim,
                 "monthly_due": False,
                 "harvest": harv,
@@ -693,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
             ag: (env_now[ag]["effective_model"] if ag == "antigravity" else (
                 env_now[ag]["configured_model"] if env_now[ag]["configured_model"] != "(default)" else ""
             ))
-            for ag in failure_store.VALID_AGENTS
+            for ag in available
         }
         retest_out = retest_runner.execute_retest_plan(
             home=home,
@@ -756,6 +781,9 @@ def main(argv: list[str] | None = None) -> int:
         for r_item in retest_out.get("results") or []:
             ekey = f"{r_item['case_id']}|{r_item['agent']}|{r_item.get('run_fingerprint', '')}"
             if r_item.get("skipped_on_error"):
+                if r_item.get("usage_limited"):
+                    # Temporary capacity loss is not a permanent fingerprint failure.
+                    continue
                 cnt = error_counts.get(ekey, 0) + 1
                 error_counts[ekey] = cnt
                 err_ev = str(r_item.get("evidence") or "复测执行异常")
@@ -838,6 +866,23 @@ def main(argv: list[str] | None = None) -> int:
             comparisons = {"jobs": {}, "remaining": 0, "calls_used": 0,
                            "warning": "对照环节异常，本次只汇报复测。请核查 " + type(exc).__name__}
         pending = comparisons["remaining"]
+        # Publish completed work without promoting the incomplete batch to latest.md.
+        if completed_clean_agents and (pending or remaining_plan or had_errors):
+            progress = {
+                "at": failure_store.now_iso(), "completed": completed_clean_agents,
+                "pending": remaining_agents, "unavailable": unavailable,
+                "errors": sorted(errored_agents), "pending_comparisons": pending,
+                "results": [
+                    {"case": case["id"], "agent": ag, "status": status}
+                    for case in failure_store.scoped_cases(fresh_store["cases"], completed_clean_agents)
+                    for ag, status in case["agent_status"].items() if status != "untested"
+                ],
+            }
+            try:
+                with failure_store.state_lock(state_dir):
+                    failure_store.atomic_write_json(state_dir / "reports/progress.json", progress, state_dir)
+            except OSError:
+                comparisons["warning"] = "阶段摘要不可写，请按端查原始记录。"
         if pending or remaining_plan:
             next_queue["comparisons"] = comparisons
         is_partial = bool(remaining_plan or pending)
@@ -865,6 +910,7 @@ def main(argv: list[str] | None = None) -> int:
         ready = not had_errors and not is_partial
         summary = {
             "triggered": True, "ok": not had_errors, "partial": is_partial,
+            "completed_agents": completed_clean_agents, "unavailable": unavailable,
             "remaining_count": len(remaining_plan) + pending,
             "calls_used": retest_out["calls_used"] + comparisons["calls_used"],
             "comparison": ablation,
@@ -900,11 +946,12 @@ def main(argv: list[str] | None = None) -> int:
             "environment_issues": len(env_store.get("issues") or []),
             "last_cycle_status": cstate.get("last_status"),
             "last_cycle_error": cstate.get("last_error"),
-            "pending_agents": rqueue.get("pending_agents") or [],
+            "enabled_agents": enabled,
+            "pending_agents": [a for a in rqueue.get("pending_agents", []) if a in enabled],
             "blocked_errors_count": len(rqueue.get("blocked_errors") or {}),
             "recorded_models": {
                 ag: (mstate.get("agents") or {}).get(ag, {}).get("effective_model")
-                for ag in failure_store.VALID_AGENTS
+                for ag in enabled
             },
         }, ensure_ascii=False, indent=2))
         return 0

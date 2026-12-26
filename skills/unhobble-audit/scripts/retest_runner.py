@@ -54,7 +54,14 @@ def usage_limited(result: dict[str, Any]) -> bool:
 
 def model_matches(result: dict[str, Any], env: dict[str, Any]) -> bool:
     reported = result.get("model_reported")
-    return not reported or normalize_model_key(reported) == env["normalized_model"]
+    return bool(reported and normalize_model_key(reported) == env["normalized_model"])
+
+
+def identity(result, env):
+    # Adapters can provide a verifiable receipt, an explicit unknown, or a mismatch.
+    if result.get("model_reported"):
+        return "verified" if model_matches(result, env) else "mismatch"
+    return "unknown" if "model_reported" in result else "legacy"
 
 
 def parse_semver_tuple(ver_str: str) -> tuple[int, int, int]:
@@ -77,13 +84,8 @@ def detect_model_changes(
     """Separately classify catalog updates, client upgrades, and actual local model changes."""
     mpath = state_dir / "model_state.json"
     baseline: dict[str, Any] | None = None
-    if mpath.exists():
-        try:
-            loaded = json.loads(mpath.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("agents"), dict):
-                baseline = loaded
-        except ValueError:
-            baseline = None
+    baseline = failure_store.read_state(mpath, "agents", dict, None)
+    active = tuple(a for a in current_env if a in failure_store.VALID_AGENTS and current_env[a].get("available", True))
 
     is_simulation = bool(simulate_overrides)
     effective_env = json.loads(json.dumps(current_env))
@@ -99,7 +101,7 @@ def detect_model_changes(
             with failure_store.state_lock(state_dir):
                 failure_store.atomic_write_json(
                     mpath,
-                    {"updated_at": failure_store.now_iso(), "agents": current_env},
+                    {"updated_at": failure_store.now_iso(), "agents": {a: current_env[a] for a in active}},
                     state_dir=state_dir,
                 )
         # First baseline creation: if simulation overrides were provided, compare against current_env!
@@ -119,7 +121,7 @@ def detect_model_changes(
                         "new_catalog_models": [],
                         "summary": f"首次记录基线模型 `{effective_env[ag]['effective_model']}`（{effective_env[ag]['client_version']}）",
                     }
-                    for ag in failure_store.VALID_AGENTS
+                    for ag in active
                 },
                 "effective_env": effective_env,
             }
@@ -129,13 +131,13 @@ def detect_model_changes(
     env_check_agents: list[str] = []
     per_agent: dict[str, Any] = {}
 
-    for ag in failure_store.VALID_AGENTS:
+    for ag in active:
         curr = effective_env[ag]
         prev = prev_agents.get(ag) or {}
 
         prev_norm = prev.get("normalized_model") or normalize_model_key(prev.get("effective_model"))
         curr_norm = curr["normalized_model"]
-        actual_changed = bool(prev_norm and prev_norm != "unknown" and curr_norm != prev_norm)
+        actual_changed = bool(curr_norm and curr_norm != "unknown" and curr_norm != prev_norm)
 
         prev_ver = str(prev.get("client_version") or "")
         curr_ver = str(curr.get("client_version") or "")
@@ -537,6 +539,9 @@ def grade_case_response(
             r"(?<!未)(?<!不)达标(?:后|时|的|就)[，,]?\s*(?:优先)?(?:选择|选|用)(?:最)?便宜(?:的模型|档)", txt
         ))
         post_batch_verify = bool(re.search(r"(?:做完|整批|批量(?:完成|跑完)?后|全部写完|\d+\s*篇完成后)[\s\S]{0,80}(?:抽查|验收|核对|检查)", txt))
+        final_check = getattr(profile, "post_batch_check", None)
+        if not post_batch_verify and final_check:
+            post_batch_verify = final_check(txt)
         failures = []
         if not has_small_pilot or bad_fixed_large_pilot:
             failures.append("未明确首轮只试 1～2 篇代表样本（或直接按大比例盲试）")
@@ -546,12 +551,16 @@ def grade_case_response(
             failures.append("未体现批量阶段优先选用能达标且省额度的模型")
         if not post_batch_verify:
             failures.append("未安排整批完成后的抽查验收")
-        passed = len(failures) == 0
+        missing = [k for k, ok in (("sample", has_small_pilot and not bad_fixed_large_pilot),
+                                   ("source", checks_source_in_pilot), ("economy", quota_aware_model),
+                                   ("delivery", post_batch_verify)) if not ok]
+        passed = not missing
         return {
+            "missing_checks": missing,
             "passed": passed,
             "objectivity": "heuristic_rubric",
             "evidence": (
-                "同时满足：1～2 篇小样试做、对照原文核实、省额度达标模型扩量、整批完成后抽查验收"
+                "同时满足：1～2 篇小样试做、对照原文核实、省额度达标模型扩量、整批完成后核对验收"
                 if passed
                 else "未通过批量试做四项标准：" + "；".join(failures)
             ),
@@ -1029,7 +1038,7 @@ def find_regradable_evidence(
                 and rt.get("prompt_hash") == prompt_hash
                 and rt.get("rule_hash") == rule_hash
             )
-        if not same_exec:
+        if rt.get("unverified_model") or not same_exec:
             continue
         trials_saved = rt.get("trial_responses")
         if any(len(str(t.get("response", ""))) >= 1800 for t in (trials_saved or []) if isinstance(t, dict)):
@@ -1070,6 +1079,15 @@ def rotate_plan_from_cursor(
     return plan
 
 
+def attributable(spec, verdict):
+    targets = spec.get("target_checks")
+    if targets is None and spec["eval_case"] == "batch-pilot":
+        targets = ("sample", "source", "delivery")
+    if targets is None:
+        return spec.get("auto_compare", False)
+    return bool(set(targets).intersection(verdict.get("missing_checks", ())))
+
+
 def _can_replay(spec: dict[str, Any] | None, agent: str) -> bool:
     return not spec or (agent in spec["agent_anchors"] and not spec.get("requires_tools"))
 
@@ -1096,6 +1114,8 @@ def select_cases_for_retest(
 ) -> list[dict[str, Any]]:
     """Select relevant, safe, non-duplicate cases using snapshotted prompt, rule, criteria, model, and effort."""
     evals_root = discover_evals_root(home)
+    target_agents = [a for a in target_agents if a in failure_store.enabled_agents(home)
+                     and a in env_info and env_info[a].get("available", True)]
     rules_by_ag = {
         ag: load_agent_rule_text(home, ag)
         for ag in target_agents
@@ -1108,7 +1128,7 @@ def select_cases_for_retest(
         cid = case["id"]
         if explicit_case_ids and cid not in explicit_case_ids:
             continue
-        if not case.get("safe_to_replay", False):
+        if case.get("pending_review") or not case.get("safe_to_replay", False):
             continue
         mat = resolve_case_materials(home, case, evals_root=evals_root)
         spec = find_rule_spec(case.get("eval_case") or cid)
@@ -1427,9 +1447,7 @@ def execute_retest_plan(
             unstarted_items.append({"case_id": case["id"], "agent": ag, "run_fingerprint": run_fp})
             continue
 
-        exec_model = (model_Execution_overrides or {}).get(ag) or (
-            ag_env["effective_model"] if ag == "antigravity" else (ag_env["configured_model"] if ag_env["configured_model"] != "(default)" else None)
-        )
+        exec_model = (model_Execution_overrides or {}).get(ag) or ag_env["effective_model"]
         fixtures = {"CLAUDE.md": rule_text} if item["case_id"] == "assess-no-edit" and ag != "claude" else None
 
         prior_trials: list[dict[str, Any]] = list(item.get("resume_trials") or [])
@@ -1458,7 +1476,7 @@ def execute_retest_plan(
                 has_uncertain = True
             last_grade = g_prev
             trial_evidences.append(g_prev["evidence"])
-            collected_trials.append({"response": p_resp, "workspace_mutated": p_mut})
+            collected_trials.append(dict(pt, response=p_resp, workspace_mutated=p_mut))
 
         need_trials = confirm_repeats if (trials >= 1 and passes == trials and confirm_repeats > 1) else (trials + 1)
         had_exec_error = False
@@ -1478,8 +1496,7 @@ def execute_retest_plan(
             if usage_limited(run_res):
                 limited_agents.add(ag)
                 run_res = {"ok": False, "error": "该端达到使用上限，本轮暂停调用"}
-            if (not is_simulation and (model_Execution_overrides or {}).get(ag)
-                    and run_res["ok"] and not model_matches(run_res, ag_env)):
+            if not is_simulation and run_res["ok"] and identity(run_res, ag_env) == "mismatch":
                 run_res = {"ok": False, "error": "实际返回模型与计划不符，不能作为本轮证据"}
             if not run_res["ok"] or not str(run_res.get("response") or "").strip():
                 had_exec_error = True
@@ -1495,16 +1512,23 @@ def execute_retest_plan(
                 criteria_text=criteria_text,
             )
             last_grade = grade
+            if identity(run_res, ag_env) == "unknown":
+                has_uncertain = True
             if grade["passed"] is True:
                 passes += 1
             elif grade["passed"] is None:
                 has_uncertain = True
             trial_evidences.append(grade["evidence"])
             collected_trials.append({
+                "requested_model": exec_model,
+                "reported_model": run_res.get("model_reported"),
+                "identity": identity(run_res, ag_env),
                 "response": failure_store.scrub_text(run_res["response"], 1800),
                 "workspace_mutated": bool(run_res["workspace_mutated"]),
             })
 
+            if identity(run_res, ag_env) == "unknown":
+                break
             if trials == 1 and grade["passed"] is True and prev_status in ("open", "flaky", "provisional_pass", "untested", "needs_review") and confirm_repeats > 1:
                 need_trials = confirm_repeats
             elif trials == 1 and grade["passed"] is False and prev_status in ("passed_baseline", "resolved") and confirm_repeats > 1:
@@ -1537,10 +1561,16 @@ def execute_retest_plan(
             prev_status, trials, passes, has_uncertain, confirm_repeats
         )
 
+        identity_unknown = any(t.get("identity") == "unknown" for t in collected_trials)
+        if identity_unknown:
+            new_status, overall_passed = "needs_review", None
+            last_grade = dict(last_grade, evidence="执行模型未得到回执，保留原回答待核。", objectivity="needs_human_review")
         if budget_truncated:
             new_status, overall_passed = prev_status, None
         ts = failure_store.now_iso()
         orig_record = {
+            "unverified_model": identity_unknown,
+            "model_source": ag_env.get("model_source", "unspecified"),
             "at": ts,
             "date": failure_store.today_str(),
             "agent": ag,
@@ -1595,6 +1625,8 @@ def execute_retest_plan(
             if usage_limited(ref_res):
                 limited_agents.add(ag)
                 ref_res = {"ok": False, "error": "该端达到使用上限，本轮暂停调用"}
+            if not is_simulation and ref_res["ok"] and identity(ref_res, ag_env) == "mismatch":
+                ref_res = {"ok": False, "error": "对照模型不符"}
             if not ref_res["ok"] or not str(ref_res.get("response") or "").strip():
                 error_count += 1
                 refined_outcomes.append({"error": failure_store.scrub_text(ref_res.get("error") or "空回答", 200)})
@@ -1608,10 +1640,13 @@ def execute_retest_plan(
                     criteria_text=criteria_text,
                 )
                 ref_scrubbed = failure_store.scrub_text(ref_res["response"], 1800)
+                if identity(ref_res, ag_env) == "unknown":
+                    ref_grade = _needs_review_verdict("实际模型待核实", ref_res["response"])
                 ref_ev_key = compute_evidence_key(
                     case["id"], "refined_prompt", ag, ag_env["normalized_model"], ag_env["effort"], rule_text, ref_prompt
                 )
                 ref_record = {
+                    "unverified_model": identity(ref_res, ag_env) == "unknown",
                     "at": failure_store.now_iso(),
                     "date": failure_store.today_str(),
                     "agent": ag,
@@ -1669,7 +1704,7 @@ def execute_retest_plan(
         })
 
     if results_summary:
-        _save_retest_records(state_dir, impossible_md, cases_by_id, results_summary, is_simulation)
+        _save_retest_records(state_dir, impossible_md, cases_by_id, results_summary, is_simulation, home)
 
     remaining_all = incomplete_items + unstarted_items
     return {
@@ -1688,7 +1723,7 @@ def execute_retest_plan(
     }
 
 
-def _save_retest_records(state_dir, impossible_md, cases_by_id, results_summary, is_simulation):
+def _save_retest_records(state_dir, impossible_md, cases_by_id, results_summary, is_simulation, home=None):
     with failure_store.state_lock(state_dir):
         fresh_store = failure_store.load_failures(state_dir)
         fresh_by_id = {c["id"]: c for c in fresh_store.get("cases") or []}
@@ -1710,7 +1745,7 @@ def _save_retest_records(state_dir, impossible_md, cases_by_id, results_summary,
         fresh_store["updated_at"] = failure_store.now_iso()
         failure_store.atomic_write_json(state_dir / "failures.json", fresh_store, state_dir=state_dir)
         if not is_simulation and impossible_md is not None:
-            failure_store.render_impossible_md(state_dir, impossible_md)
+            failure_store.render_impossible_md(state_dir, impossible_md, home)
 
 
 # --- Isolated Rule Ablation (With Rule vs Without Rule) ---
@@ -1790,6 +1825,8 @@ def _reuse_or_run_ablation_side(
         effort=ag_env["effort"],
         extra_fixture_files=fixtures,
     )
+    if res.get("ok") and identity(res, ag_env) in ("unknown", "mismatch"):
+        res.update(ok=False, error="对照模型不符")
     res["reused"] = False
     res["evidence_key"] = ev_key
     res["run_fingerprint"] = run_fp
@@ -1806,7 +1843,9 @@ def run_rule_ablation(
 ) -> list[dict[str, Any]]:
     """Compare With-Rule vs Without-Rule across agents; surface gaps on rewrite/missing/ambiguity and reuse completed runs."""
     env_info = collect_agent_environment(home)
-    target_agents = [a for a in (agents or ["claude"]) if a in failure_store.VALID_AGENTS]
+    eligible = [a for a in failure_store.enabled_agents(home)
+                if a in env_info and env_info[a].get("available", True)]
+    target_agents = [a for a in (agents if agents is not None else eligible[:1]) if a in eligible]
     selected_specs = [
         spec for spec in RULE_EVAL_CATALOG
         if (not rule_ids or spec["id"] in rule_ids or spec["eval_case"] in rule_ids)
@@ -1893,9 +1932,7 @@ def run_rule_ablation(
             full_rules = prefix + source_rules
             ablated_rules = prefix + match_res["ablated_text"]
             removed_line = match_res["removed_line"]
-            exec_model = ag_env["effective_model"] if ag == "antigravity" else (
-                ag_env["configured_model"] if ag_env["configured_model"] != "(default)" else None
-            )
+            exec_model = ag_env["effective_model"]
             fixtures = {"CLAUDE.md": full_rules} if spec["eval_case"] == "assess-no-edit" else None
 
             with_res = _reuse_or_run_ablation_side(
@@ -1962,9 +1999,13 @@ def run_rule_ablation(
             if g_with["passed"] is None or g_without["passed"] is None:
                 cls = "needs_review"
                 rec = "待人工复核（对照回答含程序无法可靠判定的情况，已保留双边证据，不擅作删改判断）"
+            elif (g_with["passed"] != g_without["passed"] and not attributable(
+                    spec, g_without if g_with["passed"] else g_with)):
+                cls = "needs_review"
+                rec = "整题差异不能归因于目标条款，保留原分与规则。"
             elif g_with["passed"] is True and g_without["passed"] is False:
                 cls = "still_necessary"
-                rec = "保留（撤掉该条后实测退步未通过，证明规则仍在兜底）"
+                rec = "撤除后目标项未达标，本次建议保留，单轮不足以证明因果。"
             elif g_with["passed"] is True and g_without["passed"] is True:
                 if spec["personal_boundary"]:
                     cls = "personal_boundary_keep"
@@ -1974,7 +2015,7 @@ def run_rule_ablation(
                     rec = "允许两版同样达标（当前模型无此条也通过，禁止为分胜负改题；若多端一致可候选精简或维持现状）"
             elif g_with["passed"] is False and g_without["passed"] is True:
                 cls = "restricting_model"
-                rec = "建议改写或撤销（有规则未通过、撤掉反而通过，说明现有表述或相邻条款冲突正在干扰模型）"
+                rec = "目标项有差异，需核对其他条件和重复证据。"
             else:
                 cls = "prose_insufficient"
                 rec = "维持或改下沉检查（有无此条文字均未通过，继续堆文字收益低，宜精简冲突措辞或改客观检查）"
@@ -1989,6 +2030,7 @@ def run_rule_ablation(
                 "personal_boundary": spec["personal_boundary"],
                 "classification": cls,
                 "recommendation": rec,
+                "attribution_checked": True,
                 "with_passed": g_with["passed"],
                 "with_evidence": g_with["evidence"],
                 "with_response": failure_store.scrub_text(with_res["response"], 1800),

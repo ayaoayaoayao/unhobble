@@ -37,6 +37,30 @@ class FirstUse(unittest.TestCase):
         self.assertNotIn("单次发生", report)
         self.assertFalse(json.loads(self.cli("cycle", "--dry-run"))["triggered"])
 
+    def test_single_client_and_evidence_boundaries(self):
+        state = self.home / ".state"
+        for client in ("codex", "antigravity", "claude"):
+            (self.home / "models.json").write_text(json.dumps({client: "local"}))
+            plan = json.loads(self.cli("cycle", "--force-monthly", "--dry-run"))
+            self.assertEqual(plan["target_agents"], [client])
+            self.assertEqual(plan["retest"]["calls_used"], 0)
+        self.assertFalse((state / "failures.json").exists())
+        self.cli("bootstrap")
+        latest = state / "reports/latest.md"
+        latest.parent.mkdir(exist_ok=True)
+        latest.write_text("original")
+        self.cli("report")
+        self.assertEqual(latest.read_text(), "original")
+        (state / "failures.json").write_text("{")
+        with self.assertRaises(ValueError):
+            self.cli("cycle")
+        self.assertEqual((state / "failures.json").read_text(), "{")
+        spec = app.retest_runner.find_rule_spec("batch-pilot")
+        grade = app.retest_runner.grade_case_response(
+            "batch-pilot", "先选1篇代表样本，对照原文，整批完成后抽查。")
+        self.assertIs(grade["passed"], False)
+        self.assertFalse(app.retest_runner.attributable(spec, grade))
+
     def test_no_overwrites_or_links(self):
         with self.assertRaises(FileExistsError):
             app.initialize(self.home)

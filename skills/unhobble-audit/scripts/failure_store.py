@@ -331,45 +331,61 @@ def _empty_env_store() -> dict[str, Any]:
     }
 
 
-def load_failures(state_dir: Path) -> dict[str, Any]:
-    fpath = state_dir / "failures.json"
-    if not fpath.exists():
-        return _empty_store()
+def enabled_agents(home=None):
+    select = getattr(profile, "enabled_agents", None)
+    return tuple(select(home or Path.home())) if select else VALID_AGENTS
+
+
+def scoped_cases(cases, enabled):
+    """Project history for display only. An inapplicable arm has no vote."""
+    catalog = {s["eval_case"]: s["agent_anchors"] for s in profile.RULE_EVAL_CATALOG}
+    for case in cases:
+        if case.get("pending_review"):
+            continue
+        allowed = catalog.get(case.get("eval_case") or case["id"], case.get("agents_affected") or enabled)
+        statuses = case.get("agent_status", {})
+        active = {a: statuses.get(a, "untested") for a in enabled if a in allowed}
+        if active:
+            yield dict(case, agent_status=active)
+
+
+def read_state(path, key, kind, default):
+    """Only ENOENT means first use. Never bootstrap over unreadable data."""
+    if path.is_symlink():
+        raise ValueError(f"Unexpected linked state: {path.name}")
     try:
-        data = json.loads(fpath.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("cases"), list):
-            return data
-    except ValueError:
-        pass
-    return _empty_store()
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or not isinstance(data.get(key), kind)
+            or (kind is list and any(not isinstance(i, dict) or not i.get("id") for i in data[key]))):
+        raise ValueError(f"Invalid state: {path.name}")
+    return data
+
+
+def load_failures(state_dir: Path) -> dict[str, Any]:
+    return read_state(state_dir / "failures.json", "cases", list, _empty_store())
 
 
 def load_env_issues(state_dir: Path) -> dict[str, Any]:
-    epath = state_dir / "environment_issues.json"
-    if not epath.exists():
-        return _empty_env_store()
-    try:
-        data = json.loads(epath.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("issues"), list):
-            return data
-    except ValueError:
-        pass
-    return _empty_env_store()
+    return read_state(state_dir / "environment_issues.json", "issues", list, _empty_env_store())
 
 
 def bootstrap_default_cases(
     state_dir: Path,
     impossible_md: Path | None = None,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """Seed the active profile only when the ledger is empty."""
     with state_lock(state_dir):
         store = load_failures(state_dir)
-        if store["cases"]:
+        if store["cases"] or (state_dir / "failures.json").exists():
             return store
         profile.seed(store, state_dir, impossible_md)
         atomic_write_json(state_dir / "failures.json", store, state_dir=state_dir)
         if impossible_md is not None:
-            render_impossible_md(state_dir, impossible_md)
+            render_impossible_md(state_dir, impossible_md, home)
         return store
 
 
@@ -382,7 +398,7 @@ def record_failure(
     """Validate, scrub, filter/classify, deduplicate-merge, and persist a failure submission."""
     agent = str(payload.get("agent") or "unknown").strip().lower()
     if agent not in VALID_AGENTS:
-        agent = "claude" if "claude" in agent else ("codex" if "codex" in agent else ("antigravity" if "agy" in agent or "gemini" in agent else "claude"))
+        raise ValueError("Unknown agent")
 
     trigger = str(payload.get("trigger_type") or "unmet_acceptance").strip()
     if trigger not in VALID_TRIGGER_TYPES:
@@ -582,7 +598,7 @@ def _render_case_block(case: dict[str, Any]) -> list[str]:
     astatus = case.get("agent_status") or {}
     status_parts = [
         f"{AGENT_LABELS[a]}：{STATUS_LABELS.get(astatus.get(a, 'untested'), astatus.get(a, 'untested'))}"
-        for a in VALID_AGENTS
+        for a in astatus
     ]
     rc_label = ROOT_CAUSE_LABELS.get(str(case.get("root_cause")), ROOT_CAUSE_LABELS["unknown"])
     trig_label = TRIGGER_LABELS.get(str(case.get("trigger_type")), str(case.get("trigger_type")))
@@ -592,7 +608,7 @@ def _render_case_block(case: dict[str, Any]) -> list[str]:
     lines.append(f"- **记录环境与归因**　{env_text}｜类型：{trig_label}｜归因：{rc_label}｜累计记录 {case.get('occurrences', 1)} 次")
     lines.append(f"- **实际尝试与结果**　{case.get('attempt_and_result', '')}")
     lines.append(f"- **未通过的检查及证据**　{case.get('failed_check_and_evidence', '')}")
-    lines.append(f"- **三家当前状态**　{' · '.join(status_parts)}")
+    lines.append(f"- **适用端状态**　{' · '.join(status_parts)}")
     if case.get("next_test_plan"):
         lines.append(f"- **下次怎么测**　{case['next_test_plan']}")
 
@@ -625,11 +641,14 @@ def _render_case_block(case: dict[str, Any]) -> list[str]:
     return lines
 
 
-def render_impossible_md(state_dir: Path, impossible_md: Path) -> str:
+def render_impossible_md(state_dir: Path, impossible_md: Path, home: Path | None = None) -> str:
     """ deterministically render IMPOSSIBLE.md from canonical failures.json & environment_issues.json."""
     store = load_failures(state_dir)
-    env_store = load_env_issues(state_dir)
-    cases = store.get("cases") or []
+    try:
+        env_store = load_env_issues(state_dir)
+    except (ValueError, OSError):
+        env_store = {"issues": [], "unreadable": True}
+    cases = list(scoped_cases(store.get("cases") or [], enabled_agents(home or (state_dir.parent if state_dir.name == ".state" else None))))
 
     active_cases: list[dict[str, Any]] = []
     canary_or_resolved: list[dict[str, Any]] = []
@@ -658,6 +677,8 @@ def render_impossible_md(state_dir: Path, impossible_md: Path) -> str:
         "",
     ]
 
+    if env_store.get("unreadable"):
+        lines.append("环境台账不可读，原件未改动。")
     meta = store.get("meta") or {}
     if meta.get("baseline_summary"):
         lines.extend([
@@ -720,15 +741,7 @@ def render_impossible_md(state_dir: Path, impossible_md: Path) -> str:
 # --- Incremental Native Log & Feedback Harvester (Zero Normal-Chat Overhead) ---
 
 def _load_cursor(state_dir: Path) -> dict[str, Any]:
-    cpath = state_dir / "harvest_cursor.json"
-    if cpath.exists():
-        try:
-            data = json.loads(cpath.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except ValueError:
-            pass
-    return {"initialized": False, "files": {}}
+    return read_state(state_dir / "harvest_cursor.json", "files", dict, {"initialized": False, "files": {}})
 
 
 def _extract_frontmatter_dict(text: str) -> tuple[dict[str, str], str]:
@@ -777,11 +790,12 @@ def harvest_native_signals(
     files_map: dict[str, float] = dict(cursor.get("files") or {})
     first_init = not bool(cursor.get("initialized"))
 
+    enabled = enabled_agents(home)
     candidate_files: list[tuple[str, Path]] = []
 
     # 1. Claude feedback memories & recent transcripts
     claude_projects = home / ".claude" / "projects"
-    if claude_projects.exists():
+    if "claude" in enabled and claude_projects.exists():
         for mf in claude_projects.glob("*/memory/*.md"):
             if mf.name != "MEMORY.md":
                 candidate_files.append(("claude_memory", mf))
@@ -789,12 +803,12 @@ def harvest_native_signals(
             candidate_files.append(("claude_jsonl", jf))
 
     env_log = profile.environment_log(home)
-    if env_log is not None and env_log.is_file():
+    if "codex" in enabled and env_log is not None and env_log.is_file():
         candidate_files.append(("environment_log", env_log))
 
     # 2. Codex session rollouts
     codex_sessions = home / ".codex" / "sessions"
-    if codex_sessions.exists():
+    if "codex" in enabled and codex_sessions.exists():
         for jf in sorted(codex_sessions.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)[:40]:
             candidate_files.append(("codex_jsonl", jf))
 
@@ -803,7 +817,7 @@ def harvest_native_signals(
         home / ".gemini" / "antigravity" / "brain",
         home / ".gemini" / "antigravity-cli" / "brain",
     ):
-        if brain_root.exists():
+        if "antigravity" in enabled and brain_root.exists():
             for tf in sorted(
                 brain_root.glob("*/.system_generated/logs/transcript.jsonl"),
                 key=lambda p: p.stat().st_mtime if p.exists() else 0,
@@ -811,6 +825,9 @@ def harvest_native_signals(
             )[:30]:
                 candidate_files.append(("agy_jsonl", tf))
 
+    # Native conversations and feedback are unconfirmed, even when a detector matches.
+    # Only deliberately supplied imports may enter the formal ledger here.
+    sources = set(extra_scan_dirs or ())
     for extra in extra_scan_dirs or []:
         if extra.is_file():
             kind = "claude_memory" if extra.suffix == ".md" else "generic_jsonl"
@@ -842,10 +859,13 @@ def harvest_native_signals(
         prev_mtime = files_map.get(str(fpath), 0.0)
         if mtime <= prev_mtime:
             continue
-        files_map[str(fpath)] = mtime
+        if fpath not in sources and kind != "environment_log":
+            files_map[str(fpath)] = mtime
+            continue
 
         try:
             raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+            files_map[str(fpath)] = mtime
         except OSError:
             continue
 
