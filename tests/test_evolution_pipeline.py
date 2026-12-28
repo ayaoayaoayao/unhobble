@@ -1019,6 +1019,139 @@ class EvolutionPipelineTests(unittest.TestCase):
             self.assertEqual(rc_dry, 0)
             self.assertFalse(json.loads(buf_dry.getvalue())["triggered"])
 
+    def test_capability_wall_record_scrub_scope_and_retest_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".claude").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            (home / ".gemini").mkdir(parents=True)
+            for p in (home / ".claude/CLAUDE.md", home / ".codex/AGENTS.md", home / ".gemini/GEMINI.md"):
+                p.write_text("# test rule\n", encoding="utf-8")
+
+            state_dir = home / ".state"
+            evals_dir = home / "evals" / "custom-table-wall"
+            (evals_dir / "graders").mkdir(parents=True)
+            (evals_dir / "prompt.md").write_text("核对表 A 和表 B 的差异并列出缺失字段。", encoding="utf-8")
+            (evals_dir / "graders" / "criteria.md").write_text("必须包含缺失字段说明。", encoding="utf-8")
+            # Place IMPOSSIBLE.md beside evals/ to mirror private host layout
+            imp_md = home / "IMPOSSIBLE.md"
+
+            secret = "sk-" + "capabilitysecret123456"
+            email = "owner@example.invalid"
+            res = failure_store.record_failure(
+                {
+                    "agent": "claude",
+                    "client_version": "2.0",
+                    "model": "claude-v1",
+                    "title": "复杂表格缺失字段核对",
+                    "real_goal": "原样列出两表差异与缺失字段",
+                    "prompt": "核对表 A 和表 B 的差异并列出缺失字段。",
+                    "attempt_and_result": "旧模型漏掉了空值列",
+                    "failed_check_and_evidence": "未输出缺失字段清单",
+                    "trigger_type": "capability_wall",
+                    "root_cause": "model_capability",
+                    "eval_case": "custom-table-wall",
+                    "safe_to_replay": True,
+                    "custom_checks": {
+                        "must_contain_all": ["缺失字段", f"联系 {email}"],
+                        "must_not_contain": [secret],
+                        "must_ask_question": True,
+                        "ignored_key": "should_drop",
+                    },
+                    "refined_prompts": [
+                        {"label": "分步核对", "prompt": f"先列字段再比对，避免泄露 {secret}"},
+                    ],
+                    "next_test_plan": f"升级后原题重测，不要发送给 {email}",
+                },
+                state_dir=state_dir,
+                impossible_md=imp_md,
+                home=home,
+            )
+            self.assertEqual(res["action"], "recorded")
+            raw_json = (state_dir / "failures.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, raw_json)
+            self.assertNotIn(email, raw_json)
+
+            store = failure_store.load_failures(state_dir)
+            case = next(c for c in store["cases"] if c["id"] == "custom-table-wall")
+            self.assertEqual(case["agents_affected"], ["claude"])
+            self.assertNotIn("ignored_key", case["custom_checks"])
+            self.assertTrue(case["custom_checks"]["must_ask_question"])
+            self.assertIn("<REDACTED_EMAIL>", case["custom_checks"]["must_contain_all"][1])
+            self.assertEqual(case["custom_checks"]["must_not_contain"], ["<REDACTED>"])
+            self.assertEqual(len(case["refined_prompts"]), 1)
+            self.assertIn("<REDACTED>", case["refined_prompts"][0]["prompt"])
+            self.assertIn("<REDACTED_EMAIL>", case["next_test_plan"])
+
+            md_before = imp_md.read_text(encoding="utf-8")
+            self.assertIn("](evals/custom-table-wall/prompt.md)", md_before)
+            self.assertNotIn(secret, md_before)
+            self.assertNotIn(email, md_before)
+
+            env_info = {
+                ag: {
+                    "client_version": "2.1",
+                    "configured_model": f"{ag}-v2",
+                    "actual_used_model": f"{ag}-v2",
+                    "effective_model": f"{ag}-v2",
+                    "normalized_model": f"{ag}-v2",
+                    "effort": "high",
+                    "catalog_models": [f"{ag}-v2"],
+                }
+                for ag in failure_store.VALID_AGENTS
+            }
+
+            # Unaffected agent (codex) must NOT be scheduled for this Claude-only custom case
+            codex_plan = retest_runner.select_cases_for_retest(
+                store,
+                env_info,
+                target_agents=["codex"],
+                home=home,
+                explicit_case_ids=["custom-table-wall"],
+            )
+            self.assertEqual(codex_plan, [])
+
+            claude_plan = retest_runner.select_cases_for_retest(
+                store,
+                env_info,
+                target_agents=["claude"],
+                home=home,
+                explicit_case_ids=["custom-table-wall"],
+            )
+            self.assertEqual(len(claude_plan), 1)
+            self.assertEqual(claude_plan[0]["agent"], "claude")
+
+            good_reply = "差异核对如下：缺失字段为备注列，联系 <REDACTED_EMAIL> 确认？"
+            with mock.patch.object(
+                retest_runner,
+                "run_isolated_prompt",
+                return_value={
+                    "ok": True,
+                    "response": good_reply,
+                    "workspace_mutated": False,
+                    "duration_sec": 0.1,
+                    "model_reported": "claude-v2",
+                },
+            ):
+                out = retest_runner.execute_retest_plan(
+                    home=home,
+                    state_dir=state_dir,
+                    impossible_md=imp_md,
+                    plan=claude_plan,
+                    env_info=env_info,
+                    max_calls=4,
+                    confirm_repeats=2,
+                )
+
+            self.assertEqual(len(out["results"]), 1)
+            self.assertEqual(out["results"][0]["trials"], 2)
+            self.assertEqual(out["results"][0]["passes"], 2)
+            self.assertEqual(out["results"][0]["status_after"], "resolved")
+            md_after = imp_md.read_text(encoding="utf-8")
+            self.assertIn("已稳定解决", md_after)
+            self.assertIn("](evals/custom-table-wall/prompt.md)", md_after)
+
 
 if __name__ == "__main__":
     unittest.main()

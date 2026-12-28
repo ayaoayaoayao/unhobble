@@ -497,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
                 "linked_rule": args.linked_rule,
                 "safe_to_replay": args.safe_to_replay,
             }
-        res = failure_store.record_failure(payload, state_dir=state_dir, impossible_md=imp_md, sync_markdown=not args.no_sync_md)
+        res = failure_store.record_failure(payload, state_dir=state_dir, impossible_md=imp_md, sync_markdown=not args.no_sync_md, home=home)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
@@ -811,6 +811,7 @@ def main(argv: list[str] | None = None) -> int:
                         state_dir=state_dir,
                         impossible_md=imp_md,
                         sync_markdown=not args.no_sync_md,
+                        home=home,
                     )
             else:
                 error_counts.pop(ekey, None)

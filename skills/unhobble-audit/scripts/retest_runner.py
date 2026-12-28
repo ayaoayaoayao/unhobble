@@ -1088,8 +1088,11 @@ def attributable(spec, verdict):
     return bool(set(targets).intersection(verdict.get("missing_checks", ())))
 
 
-def _can_replay(spec: dict[str, Any] | None, agent: str) -> bool:
-    return not spec or (agent in spec["agent_anchors"] and not spec.get("requires_tools"))
+def _can_replay(spec: dict[str, Any] | None, agent: str, case: dict[str, Any] | None = None) -> bool:
+    if spec:
+        return agent in spec["agent_anchors"] and not spec.get("requires_tools")
+    affected = (case or {}).get("agents_affected")
+    return not affected or agent in affected
 
 
 def _case_rules(home: Path, agent: str, base: str, spec: dict[str, Any] | None) -> str | None:
@@ -1138,7 +1141,7 @@ def select_cases_for_retest(
         criteria_hash = compute_criteria_hash(criteria_text, case.get("custom_checks"))
 
         for ag in target_agents:
-            if ag not in failure_store.VALID_AGENTS or not _can_replay(spec, ag):
+            if ag not in failure_store.VALID_AGENTS or not _can_replay(spec, ag, case):
                 continue
             st = (case.get("agent_status") or {}).get(ag, "untested")
             is_canary = bool(case.get("is_regression_canary"))
@@ -1314,7 +1317,7 @@ def execute_retest_plan(
             continue
         ag = item["agent"]
         spec = find_rule_spec(case.get("eval_case") or case["id"])
-        if not _can_replay(spec, ag):
+        if not _can_replay(spec, ag, case):
             continue
         ag_env = env_info[ag]
         prev_status = (case.get("agent_status") or {}).get(ag, "untested")

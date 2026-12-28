@@ -141,3 +141,23 @@ class FirstUse(unittest.TestCase):
         text = "在 GitHub 新建一个空仓库。用 git remote add 关联本地目录，git push 上传笔记。"
         self.assertIsNone(grade("terms-gloss", text)["passed"])
         self.assertIs(grade("terms-gloss", "git remote add; git push")["passed"], False)
+
+    def test_impossible_md_links_and_docs_conformance(self):
+        import re
+        self.cli("bootstrap")
+        imp_path = self.home / ".state/IMPOSSIBLE.md"
+        text = imp_path.read_text(encoding="utf-8")
+        links = re.findall(r"\]\((\.\./agent-rules/evals/[^)]+)\)", text)
+        self.assertEqual(len(links), 10)
+        for rel in links:
+            target = (imp_path.parent / rel).resolve()
+            self.assertTrue(target.is_file(), f"Broken IMPOSSIBLE.md link: {rel}")
+        self.assertNotIn("](evals/", text)
+
+        root = Path(__file__).resolve().parent.parent
+        user_home_prefix = "/" + "Users/"
+        for doc_rel in ("README.md", "skills/failure-tracker/SKILL.md"):
+            doc = (root / doc_rel).read_text(encoding="utf-8")
+            self.assertIn("IMPOSSIBLE.md", doc)
+            self.assertNotIn(user_home_prefix, doc)
+

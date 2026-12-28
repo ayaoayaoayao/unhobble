@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 # 只识别经过离线正反例检查的判据版本。正文归题库维护，标准更新后先标待复核。
@@ -490,18 +491,23 @@ def answer(
         return dict(error, error="未指定本机回答程序，跳过调用。")
     request = dict(agent=agent, prompt=prompt, rules=rule_text, model=model,
                    effort=effort, fixtures=extra_fixture_files or {})
+    started = time.monotonic()
     try:
         with tempfile.TemporaryDirectory() as workspace:
             proc = subprocess.run([adapter], cwd=workspace, timeout=timeout_sec,
                                   input=json.dumps(request), capture_output=True,
                                   encoding="utf-8", check=True)
             if any(Path(workspace).iterdir()):
-                return dict(error, error="回答程序写入了工作目录", workspace_mutated=True)
+                return dict(error, error="回答程序写入了工作目录", workspace_mutated=True,
+                            duration_sec=round(time.monotonic() - started, 3))
         result = json.loads(proc.stdout)
         if (not isinstance(result, dict) or result.get("model") != model
                 or not isinstance(result.get("response"), str) or not result["response"].strip()):
-            return dict(error, error="模型标识不符或回答为空")
+            return dict(error, error="模型标识不符或回答为空",
+                        duration_sec=round(time.monotonic() - started, 3))
         return dict(ok=True, response=failure_store.scrub_text(result["response"], 12000),
-                    model_reported=model, workspace_mutated=False, duration_sec=0.0)
+                    model_reported=model, workspace_mutated=False,
+                    duration_sec=round(time.monotonic() - started, 3))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return dict(error, error=f"回答程序异常 {type(exc).__name__}")
+        return dict(error, error=f"回答程序异常 {type(exc).__name__}",
+                    duration_sec=round(time.monotonic() - started, 3))

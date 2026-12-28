@@ -53,6 +53,33 @@ python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-la
 
 自动报告按轮次保存在 `.state/reports/`，普通汇总写入 `manual.md`。部分完成时可查带时间的 `progress.json`。原生日志只建立候选索引，正式入账需明确核实。台账损坏时保留原件，恢复有效副本后再继续。
 
+## 记录上次做不到的事
+
+工作区里的清单文件是 `.state/IMPOSSIBLE.md`，由结构化台账 `.state/failures.json` 自动脱敏渲染；权限、超时等环境问题单独记在 `.state/environment_issues.json`。日常记录也可配合 [failure-tracker 技能](skills/failure-tracker/SKILL.md) 使用。
+
+```sh
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab record --stdin-json <<'JSON'
+{
+  "agent": "claude",
+  "title": "复杂表格核对遗漏边界",
+  "real_goal": "原样输出缺失字段并标注来源",
+  "prompt": "请核对表 A 与表 B 的差异，列出缺失字段。",
+  "attempt_and_result": "上次漏掉了空值字段",
+  "failed_check_and_evidence": "未指出缺失字段名",
+  "trigger_type": "capability_wall",
+  "root_cause": "model_capability",
+  "safe_to_replay": true,
+  "custom_checks": { "must_contain_all": ["缺失字段"] }
+}
+JSON
+```
+
+当你更新 `models.json` 里的模型标识后，`cycle` 会用原题和原标准重新测这些记录为 `safe_to_replay: true` 的能力边界案例（未配置 `custom_checks` 或自动判据时保留证据待人工复核），并在 `.state/reports/latest.md` 第一问「过去做不到的事情，现在能否稳定完成？」中给出结果。默认只针对 `agents_affected`（未填写时仅记录端）复测，避免无关端浪费调用。
+
+设计参考：
+- Anthropic，[Why is AI moving so fast?](https://youtu.be/a3H2yuIFMCg)：上次 AI 没做到的事，别默认新模型依然做不到，留好最小案例等升级后复测。
+- Claude，[Automating eval design and hillclimbing with Claude](https://claude.dev/blog/automating-eval-design-and-hillclimbing/)：原题与改条件对照分开记，先验证判分标准稳定性，并把调优集与留出验收集分离以防过拟合。
+
 ## 离线验收
 
 ```sh
