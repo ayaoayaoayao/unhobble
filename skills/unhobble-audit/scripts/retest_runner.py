@@ -216,6 +216,11 @@ def _normalize_criteria_text(text: str | None) -> str:
 
 def discover_evals_root(home: Path) -> Path | None:
     """Locate linked rules repo evals/ directory from `home` without leaving isolated test roots."""
+    custom_evals = getattr(profile, "evals_root", None)
+    if callable(custom_evals):
+        cand = custom_evals(home)
+        if cand is not None and Path(cand).is_dir():
+            return Path(cand)
     _, linked_repos = scan_harness.discover_rules(home, set())
     for repo in linked_repos:
         cand = repo / "evals"
@@ -231,9 +236,9 @@ def discover_evals_root(home: Path) -> Path | None:
                     return cand
             except OSError:
                 continue
-    fallback = home / "agent-rules" / "evals"
-    if fallback.is_dir():
-        return fallback
+    for fallback in (home / "evals", home / "agent-rules" / "evals"):
+        if fallback.is_dir():
+            return fallback
     return None
 
 
@@ -685,7 +690,7 @@ def grade_case_response(
 
 # --- Isolated Multi-Agent Runner & Rule Association ---
 
-RULE_FILES = {
+RULE_FILES = getattr(profile, "RULE_FILES", None) or {
     "claude": ".claude/CLAUDE.md",
     "codex": ".codex/AGENTS.md",
     "antigravity": ".gemini/GEMINI.md",

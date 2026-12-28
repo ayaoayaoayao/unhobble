@@ -128,7 +128,10 @@ def _compute_saturation(home: Path, state_dir: Path | None) -> dict[str, Any]:
 
 def diagnose_baseline(home: Path, state_dir: Path | None = None) -> dict[str, Any]:
     """Build a read-only quantitative baseline covering budget, coverage, determinism, and saturation."""
-    env_now = retest_runner.collect_agent_environment(home) if (home / "models.json").is_file() else {}
+    try:
+        env_now = retest_runner.collect_agent_environment(home)
+    except FileNotFoundError:
+        env_now = {}
     lifecycle = rule_lifecycle.inspect_rule_budget(home, env_info=env_now, state_dir=state_dir)
     associations = retest_runner.audit_rule_associations(home)
     grader_check = diagnose_grader_determinism()

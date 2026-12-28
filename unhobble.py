@@ -181,6 +181,192 @@ def hillclimb_demo() -> None:
         print("规则原文未变。是否修改由使用者决定。")
 
 
+_HOST_PROFILE_TEMPLATE = '''"""Private host profile: unidirectional adapter from this repo to pinned Unhobble core."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import example_profile
+
+ROOT = Path(__file__).resolve().parent.parent
+
+CRITERIA_SIGNATURES = dict(example_profile.CRITERIA_SIGNATURES)
+SESSION_RULES = "rules/session-titles.md"
+RULE_FILES = {
+    "claude": "rules/CLAUDE.md",
+    "codex": "rules/AGENTS.md",
+    "antigravity": "rules/GEMINI.md",
+}
+RULE_EVAL_CATALOG = [
+    dict(spec, source=SESSION_RULES) if spec.get("source") == example_profile.SESSION_RULES else dict(spec)
+    for spec in example_profile.RULE_EVAL_CATALOG
+]
+
+DECISION_OWNER = example_profile.DECISION_OWNER
+VOICE_OPTION = example_profile.VOICE_OPTION
+UI_TERMS = dict(example_profile.UI_TERMS)
+PINNED_ISSUES = set(example_profile.PINNED_ISSUES)
+STATE_LABEL = example_profile.STATE_LABEL
+REPORT_REMINDER = example_profile.REPORT_REMINDER
+
+default_state_dir = example_profile.default_state_dir
+enabled_agents = example_profile.enabled_agents
+collect_agent_environment = example_profile.collect_agent_environment
+configured_adapter = example_profile.configured_adapter
+answer = example_profile.answer
+environment_log = example_profile.environment_log
+environment_records = example_profile.environment_records
+
+
+def evals_root(home: Path) -> Path:
+    return Path(home) / "evals"
+
+
+def lifecycle_config_path(home: Path) -> Path:
+    return Path(home) / "rule_lifecycle.json"
+
+
+def add_workspace_arguments(parser) -> None:
+    parser.add_argument("--home", type=Path, default=ROOT, help="Private host repository root")
+
+
+def resolve_workspace(args, parser):
+    home = args.home.expanduser().resolve()
+    if home == Path.home().resolve() or not (home / "rules").is_dir():
+        parser.error("请选择包含 rules/ 的独立私有宿主仓库，不能使用用户主目录。")
+    state_dir = default_state_dir(home)
+    if state_dir.is_symlink() or state_dir.resolve().parent != home:
+        parser.error("宿主仓库的 .state 不能指向其他目录。")
+    imp_md = None if args.no_sync_md else state_dir / "IMPOSSIBLE.md"
+    return home, state_dir, imp_md
+
+
+def seed(store, state_dir, impossible_md) -> None:
+    from failure_store import VALID_AGENTS, compute_fingerprint
+
+    fixtures = ROOT / "evals"
+    for cid in (
+        "terms-gloss",
+        "visual-decision",
+        "problem-definition",
+        "batch-pilot",
+        "backup-design-light",
+    ):
+        folder = fixtures / cid
+        prompt = (folder / "prompt.md").read_text(encoding="utf-8").strip()
+        criteria = (folder / "graders/criteria.md").read_text(encoding="utf-8").strip()
+        store["cases"].append({
+            "id": cid,
+            "eval_case": cid,
+            "title": "示例 · " + cid,
+            "fingerprint": compute_fingerprint(cid, prompt, "", ""),
+            "real_goal": criteria,
+            "prompt": prompt,
+            "criteria_text": criteria,
+            "safe_to_replay": True,
+            "is_regression_canary": cid != "terms-gloss",
+            "agent_status": {ag: "untested" for ag in VALID_AGENTS},
+            "occurrences": 0,
+            "history": [],
+            "retest_history": [],
+        })
+'''
+
+_HOST_RUN_TEMPLATE = '''#!/usr/bin/env python3
+"""Single unified entrypoint binding this private host repo to pinned Unhobble core."""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+core_override = os.environ.get("UNHOBBLE_CORE", "").strip()
+CORE_SCRIPTS = Path(core_override) if core_override else (ROOT / "vendor" / "unhobble" / "skills" / "unhobble-audit" / "scripts")
+if not CORE_SCRIPTS.is_dir():
+    raise SystemExit(
+        f"未找到 Unhobble 核心脚本目录：{CORE_SCRIPTS}\\n"
+        "请先固定核心子模块（git submodule add https://github.com/ayaoayaoayao/unhobble.git vendor/unhobble），"
+        "或设置环境变量 UNHOBBLE_CORE。"
+    )
+if str(CORE_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(CORE_SCRIPTS))
+
+import unhobble_runtime  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("host_profile", Path(__file__).resolve().parent / "profile.py")
+if spec is None or spec.loader is None:
+    raise RuntimeError("Failed to load host/profile.py")
+host_profile = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host_profile)
+unhobble_runtime.bind(host_profile, validate=True)
+
+import evolve_harness  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(evolve_harness.main(sys.argv[1:]))
+'''
+
+_HOST_README_TEMPLATE = '''# 个人规则与验收库（Single Private Host）
+
+高内聚、低耦合的双仓结构：**本仓库（私有） → 固定版本的公开 `unhobble` 核心**。
+日常只通过 `host/run.py` 一个入口执行，不再跨两个私有仓库维护多套运行脚本。
+
+## 三步完成接入
+
+1. 固定公开核心版本（放在 `vendor/unhobble`）：
+   ```sh
+   git init
+   git submodule add https://github.com/ayaoayaoayao/unhobble.git vendor/unhobble
+   ```
+2. 把个人资产迁入本仓库对应目录（覆盖示例内容即可）：
+   - 三端规则正文 → `rules/`（`CLAUDE.md`、`AGENTS.md`、`GEMINI.md`、`session-titles.md`）
+   - 私人题库与正/反向判据 → `evals/`
+   - 模型与思考档位 → `models.json`；规则预算与拐杖复审周期 → `rule_lifecycle.json`
+   - 真实本机适配器 → 通过 `UNHOBBLE_ADAPTER` 注入，或直接替换 `host/profile.py` 里的 `configured_adapter` / `answer`
+3. 统一使用单入口运行（默认 `--home` 即本仓库根目录）：
+   ```sh
+   python3 -B host/run.py bootstrap
+   python3 -B host/run.py baseline
+   python3 -B host/run.py status
+   python3 -B host/run.py hillclimb --agent codex --try-effort low --dry-run
+   ```
+'''
+
+
+def initialize_host(target: Path) -> None:
+    """Create a new single-private-host repo scaffold without linking user home or credentials."""
+    target = target.expanduser()
+    if target.resolve() == Path.home().resolve():
+        raise ValueError("Refusing to initialize inside user home directory")
+    target.mkdir()
+    examples = ROOT / "examples/agent-rules"
+    rules_dir = target / "rules"
+    rules_dir.mkdir()
+    for src_name, dst_name in (
+        ("CLAUDE.md", "CLAUDE.md"),
+        ("CODEX.md", "AGENTS.md"),
+        ("GEMINI.md", "GEMINI.md"),
+        ("session-titles.md", "session-titles.md"),
+    ):
+        shutil.copyfile(examples / src_name, rules_dir / dst_name)
+    shutil.copytree(examples / "evals", target / "evals")
+    models = {agent: {"model": agent + "-sample-v1", "effort": "high"} for agent in failure_store.VALID_AGENTS}
+    (target / "models.json").write_text(json.dumps(models, indent=2) + "\n", encoding="utf-8")
+    lifecycle = {"clause_budget": 12, "review_after_days": 90, "rules": {}}
+    (target / "rule_lifecycle.json").write_text(json.dumps(lifecycle, indent=2) + "\n", encoding="utf-8")
+    (target / ".gitignore").write_text(".state/\n__pycache__/\n*.pyc\n*.log\n", encoding="utf-8")
+    host_dir = target / "host"
+    host_dir.mkdir()
+    (host_dir / "profile.py").write_text(_HOST_PROFILE_TEMPLATE, encoding="utf-8")
+    run_py = host_dir / "run.py"
+    run_py.write_text(_HOST_RUN_TEMPLATE, encoding="utf-8")
+    if sys.platform != "win32":
+        run_py.chmod(0o755)
+    (target / "README.md").write_text(_HOST_README_TEMPLATE, encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unhobble 本地巡检与复测")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -195,6 +381,8 @@ def main():
     base.add_argument("--json", action="store_true", help="输出 JSON 格式基线诊断")
     init = sub.add_parser("init", help="在全新目录建立可编辑的示例工作区")
     init.add_argument("workspace", type=Path)
+    init_host = sub.add_parser("init-host", help="在全新目录建立单私有宿主仓库脚手架（双仓高内聚架构）")
+    init_host.add_argument("target", type=Path)
     args = parser.parse_args()
     if args.command == "demo":
         demo()
@@ -203,13 +391,21 @@ def main():
     elif args.command == "baseline":
         import hillclimb_eval
         ws = args.workspace.expanduser().resolve()
-        if not (ws / "models.json").is_file():
-            parser.error("请选择包含 models.json 的独立工作区。")
+        if not (ws / "models.json").is_file() and not (ws / "rules").is_dir():
+            parser.error("请选择包含 models.json 或 rules/ 的独立工作区。")
         state_dir = ws / ".state"
         diag = hillclimb_eval.diagnose_baseline(ws, state_dir=state_dir if state_dir.is_dir() else None)
         print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
     elif args.command == "scan":
         print(inventory(Path.home(), args.details, args.json))
+    elif args.command == "init-host":
+        try:
+            initialize_host(args.target)
+        except FileExistsError:
+            parser.error("目标已存在，未覆盖。请使用新目录。")
+        except ValueError as exc:
+            parser.error(str(exc))
+        print("已创建私有宿主仓库脚手架。请按 README 将核心固定在 vendor/unhobble 并迁入个人规则与题库。")
     else:
         try:
             initialize(args.workspace)

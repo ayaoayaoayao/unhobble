@@ -18,7 +18,8 @@ VALID_LAYERS = ("permanent_boundary", "model_crutch", "skill", "hook")
 
 def load_lifecycle_config(home: Path) -> dict[str, Any]:
     """Load optional rule_lifecycle.json from the workspace without touching user files."""
-    cfg_path = home / "rule_lifecycle.json"
+    custom_cfg = getattr(failure_store.profile, "lifecycle_config_path", None)
+    cfg_path = Path(custom_cfg(home)) if callable(custom_cfg) else (home / "rule_lifecycle.json")
     if not cfg_path.is_file():
         return {
             "clause_budget": DEFAULT_CLAUSE_BUDGET,
@@ -175,8 +176,11 @@ def inspect_rule_budget(
     default_review_days = cfg["review_after_days"]
     today_date = today or dt.date.today()
 
-    if env_info is None and (home / "models.json").is_file():
-        env_info = retest_runner.collect_agent_environment(home)
+    if env_info is None:
+        try:
+            env_info = retest_runner.collect_agent_environment(home)
+        except FileNotFoundError:
+            env_info = {}
     env_map = env_info or {}
     ab_map = _load_ablation_records(state_dir)
 

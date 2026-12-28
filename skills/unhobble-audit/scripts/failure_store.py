@@ -648,8 +648,17 @@ def record_failure(
 def _evals_link_prefix(impossible_md: Path, ws_home: Path | None, eval_slug: str) -> str:
     if (impossible_md.parent / "evals" / eval_slug / "prompt.md").is_file():
         return "evals"
-    if ws_home is not None and (ws_home / "agent-rules" / "evals" / eval_slug / "prompt.md").is_file():
-        return os.path.relpath(ws_home / "agent-rules" / "evals", impossible_md.parent).replace("\\", "/")
+    if ws_home is not None:
+        custom_evals = getattr(profile, "evals_root", None)
+        candidates: list[Path] = []
+        if callable(custom_evals):
+            custom_dir = custom_evals(ws_home)
+            if custom_dir is not None:
+                candidates.append(Path(custom_dir))
+        candidates.extend([ws_home / "evals", ws_home / "agent-rules" / "evals"])
+        for cand in candidates:
+            if (cand / eval_slug / "prompt.md").is_file():
+                return os.path.relpath(cand, impossible_md.parent).replace("\\", "/")
     return "evals"
 
 
