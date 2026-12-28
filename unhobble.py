@@ -17,6 +17,7 @@ import evolve_harness
 import failure_store
 import retest_runner
 import scan_harness
+import system_log
 
 
 def inventory(home: Path, details: bool = False, as_json: bool = False) -> str:
@@ -331,7 +332,10 @@ while [ -L "$SCRIPT" ]; do
   esac
 done
 ROOT="$(CDPATH= cd -- "$(dirname -- "$SCRIPT")/.." && pwd)"
-exec python3 -B "$ROOT/host/run.py" baseline --check
+python3 -B "$ROOT/host/run.py" baseline --check
+if [ "${UNHOBBLE_AUTO_BG:-1}" != "0" ]; then
+  python3 -B "$ROOT/host/run.py" auto-check --background --quiet-on-pass || true
+fi
 '''
 
 _HOST_README_TEMPLATE = '''# agent-rules
@@ -343,10 +347,13 @@ _HOST_README_TEMPLATE = '''# agent-rules
    git submodule add https://github.com/ayaoayaoayao/unhobble.git vendor/unhobble
    ```
 2. 迁入配置：按需调整 `models.json`、`rule_lifecycle.json` 和 `host/profile.py` 里的适配器。
-3. 统一入口（可选启用推送前零费用检查）：
+3. 统一入口与推送钩子（同步零费用基线 + 后台全自动验证，可设 `UNHOBBLE_AUTO_BG=0` 关闭后台触发）：
    ```sh
    python3 -B host/run.py bootstrap
    python3 -B host/run.py baseline --check
+   python3 -B host/run.py auto-check --dry-run
+   python3 -B host/run.py health
+   python3 -B host/run.py logs --limit 20
    ln -sf ../../host/pre-push .git/hooks/pre-push
    ```
 '''
@@ -424,6 +431,13 @@ def initialize_host(target: Path, existing: bool = False) -> dict[str, list[str]
     return {"created": created, "skipped": skipped}
 
 
+def _resolve_standalone_workspace(workspace: Path, parser: argparse.ArgumentParser) -> Path:
+    ws = workspace.expanduser().resolve()
+    if not (ws / "models.json").is_file() and not (ws / "rules").is_dir() and not (ws / "evals").is_dir():
+        parser.error("请选择包含 models.json、rules/ 或 evals/ 的独立工作区。")
+    return ws
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unhobble 本地巡检与复测")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -437,6 +451,18 @@ def main():
     base.add_argument("workspace", type=Path)
     base.add_argument("--json", action="store_true", help="输出 JSON 格式基线诊断")
     base.add_argument("--check", action="store_true", help="发现关联缺口、判分波动或超预算时返回退出码 1")
+    logs_cmd = sub.add_parser("logs", help="只读查看工作区自动化系统日志")
+    logs_cmd.add_argument("workspace", type=Path)
+    logs_cmd.add_argument("--limit", type=int, default=50)
+    logs_cmd.add_argument("--component", default=None)
+    logs_cmd.add_argument("--status", choices=system_log.VALID_STATUSES, default=None)
+    logs_cmd.add_argument("--event", default=None)
+    logs_cmd.add_argument("--since-hours", type=float, default=None)
+    logs_cmd.add_argument("--json", action="store_true", help="输出 JSON 格式系统日志")
+    health_cmd = sub.add_parser("health", help="只读查看工作区自动化健康概览")
+    health_cmd.add_argument("workspace", type=Path)
+    health_cmd.add_argument("--stale-days", type=int, default=14)
+    health_cmd.add_argument("--json", action="store_true", help="输出 JSON 格式健康概览")
     init = sub.add_parser("init", help="在全新目录建立可编辑的示例工作区")
     init.add_argument("workspace", type=Path)
     init_host = sub.add_parser("init-host", help="建立或非破坏性接入私有规则仓库宿主入口")
@@ -449,9 +475,7 @@ def main():
         hillclimb_demo()
     elif args.command == "baseline":
         import hillclimb_eval
-        ws = args.workspace.expanduser().resolve()
-        if not (ws / "models.json").is_file() and not (ws / "rules").is_dir() and not (ws / "evals").is_dir():
-            parser.error("请选择包含 models.json、rules/ 或 evals/ 的独立工作区。")
+        ws = _resolve_standalone_workspace(args.workspace, parser)
         state_dir = ws / ".state"
         diag = hillclimb_eval.diagnose_baseline(ws, state_dir=state_dir if state_dir.is_dir() else None)
         print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
@@ -461,6 +485,21 @@ def main():
             or diag["rule_budget"]["totals"]["over_budget_agents"]
         ):
             raise SystemExit(1)
+    elif args.command == "logs":
+        ws = _resolve_standalone_workspace(args.workspace, parser)
+        entries = system_log.read_logs(
+            ws / ".state",
+            limit=args.limit,
+            component=args.component,
+            status=args.status,
+            event=args.event,
+            since_hours=args.since_hours,
+        )
+        print(json.dumps(entries, ensure_ascii=False, indent=2) if args.json else system_log.format_logs_markdown(entries))
+    elif args.command == "health":
+        ws = _resolve_standalone_workspace(args.workspace, parser)
+        summary = system_log.summarize_health(ws / ".state", stale_days=args.stale_days)
+        print(json.dumps(summary, ensure_ascii=False, indent=2) if args.json else system_log.format_health_markdown(summary))
     elif args.command == "scan":
         print(inventory(Path.home(), args.details, args.json))
     elif args.command == "init-host":

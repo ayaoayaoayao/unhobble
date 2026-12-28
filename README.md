@@ -103,6 +103,23 @@ python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-la
 - 工作区可选 `rule_lifecycle.json` 记录 `clause_budget`（默认 `12`）、`review_after_days`（默认 `90`）与各条拐杖的 `reviewed_at` / `layer_override`；
 - `UNHOBBLE_ADAPTER` 标准输出可附带非负数值 `cost_usd`（及 `input_tokens`、`output_tokens`、`cache_read_tokens`），缺失时不会推断节省。
 
+## 全自动验证与系统可观测性
+
+改动规则或更新模型标识后，可按需运行只读影响分析、打包剥离或全自动验证（全程不修改规则原文，且自动模式严守 60/40 留出集隔离）：
+
+```sh
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab impact
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab group-ablate --agent codex --dry-run
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab auto-check --dry-run
+python3 -B unhobble.py health ../unhobble-lab
+python3 -B unhobble.py logs ../unhobble-lab --limit 20
+```
+
+- **影响定位（`impact`）**：基于 Git diff（或无 Git 时的快照对照）定位受影响规则，自动附加 1 条未改动跨规则金丝雀，留出集条目仅延后提醒、不自动执行。
+- **打包剥离（`group-ablate`）**：仅在内存中剥离全部临时拐杖并完整保留永久边界，输出附带隔离短评测提示。
+- **全自动验证（`auto-check`）与异步 `pre-push`**：整合静态基线、变更影响、SHA-256 去重、分支保护（默认 `main`/`master`）与调用上限。私有宿主仓库的 `host/pre-push` 先同步执行 `baseline --check`，再非阻塞拉起 `auto-check --background --quiet-on-pass`（通过文件锁防并发，设 `UNHOBBLE_AUTO_BG=0` 可关闭后台触发）。
+- **系统日志与防静默失效（`logs` / `health`）**：所有事件经脱敏写入 `.state/system.log.jsonl`（满 1 MiB 自动轮转）；`.state/automation_health.json` 仅在真实通过（`ok_green`）时更新 `last_verified_green_at`，缺失 `UNHOBBLE_ADAPTER`（`skipped_no_adapter`）、执行异常或检测到退步均不会伪装绿灯，并自动生成 `.state/ATTENTION.md`，直至下次有效绿灯后自动清除。
+
 ## 离线验收
 
 ```sh
