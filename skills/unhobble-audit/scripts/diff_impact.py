@@ -168,6 +168,7 @@ def compute_impact_fingerprint(
     touched_rule_contents: dict[str, str],
     per_agent: dict[str, dict[str, Any]],
     criteria_hashes: dict[str, str],
+    prompt_hashes: dict[str, str] | None = None,
 ) -> str:
     """Compute 16-char SHA-256 fingerprint for deduplicating identical verification inputs."""
     models_payload = {
@@ -191,18 +192,79 @@ def compute_impact_fingerprint(
         for ag in enabled
         if ag in per_agent
     }
-    basis = json.dumps(
-        {
-            "enabled_agents": list(enabled),
-            "models": models_payload,
-            "touched_rule_hashes": content_hashes,
-            "plans": plans_payload,
-            "criteria_hashes": dict(sorted(criteria_hashes.items())),
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
+    basis_obj: dict[str, Any] = {
+        "enabled_agents": list(enabled),
+        "models": models_payload,
+        "touched_rule_hashes": content_hashes,
+        "plans": plans_payload,
+        "criteria_hashes": dict(sorted(criteria_hashes.items())),
+    }
+    if prompt_hashes:
+        basis_obj["prompt_hashes"] = dict(sorted(prompt_hashes.items()))
+    basis = json.dumps(basis_obj, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def _merge_changed_maps(
+    primary: dict[Any, dict[str, Any]],
+    extra: dict[Any, dict[str, Any]],
+) -> tuple[dict[Any, dict[str, Any]], bool]:
+    """Union two changed-file maps (lines unioned, flags ORed). Returns (merged, added_new_info)."""
+    merged: dict[Any, dict[str, Any]] = {
+        k: {
+            "lines": sorted(set(v.get("lines") or [])),
+            "deletion_hunk": bool(v.get("deletion_hunk")),
+            "file_touched": bool(v.get("file_touched", True)),
+        }
+        for k, v in primary.items()
+    }
+    added_new = False
+    for k, info in extra.items():
+        new_lines = set(info.get("lines") or [])
+        new_del = bool(info.get("deletion_hunk"))
+        if k not in merged:
+            merged[k] = {
+                "lines": sorted(new_lines),
+                "deletion_hunk": new_del,
+                "file_touched": bool(info.get("file_touched", True)),
+            }
+            added_new = True
+            continue
+        cur = merged[k]
+        cur_lines = set(cur["lines"])
+        if not new_lines.issubset(cur_lines) or (new_del and not cur["deletion_hunk"]):
+            added_new = True
+        cur["lines"] = sorted(cur_lines | new_lines)
+        cur["deletion_hunk"] = cur["deletion_hunk"] or new_del
+        cur["file_touched"] = cur["file_touched"] or bool(info.get("file_touched", True))
+    return merged, added_new
+
+
+def _extract_changed_eval_slugs(
+    home: Path,
+    evals_root: Path | None,
+    by_home_rel: dict[str, dict[str, Any]],
+    by_resolved: dict[Path, dict[str, Any]],
+) -> set[str]:
+    """Return eval slugs whose prompt.md or graders/criteria.md was touched."""
+    if evals_root is None:
+        return set()
+    evals_resolved = evals_root.resolve(strict=False)
+    candidates: list[Path] = list(by_resolved.keys())
+    for rel in by_home_rel:
+        candidates.append((home / rel).resolve(strict=False))
+
+    slugs: set[str] = set()
+    for path in candidates:
+        try:
+            sub = path.relative_to(evals_resolved).parts
+        except ValueError:
+            continue
+        if len(sub) == 2 and sub[1] == "prompt.md":
+            slugs.add(sub[0])
+        elif len(sub) == 3 and sub[1] == "graders" and sub[2] == "criteria.md":
+            slugs.add(sub[0])
+    return slugs
 
 
 def _partition_agent_impact(
@@ -214,10 +276,12 @@ def _partition_agent_impact(
     curr_snapshots: dict[str, str],
     touched_rule_contents: dict[str, str],
     include_canary: bool,
+    changed_eval_slugs: set[str] | None = None,
 ) -> dict[str, Any]:
     """Partition impacted rule specs for one agent into train/holdout/ungradable + canary."""
     train_pool, holdout_pool = agent_train_holdout_split(agent)
     holdout_set = set(holdout_pool)
+    eval_slugs = changed_eval_slugs or set()
 
     impacted_cases: list[str] = []
     holdout_deferred: list[str] = []
@@ -231,23 +295,29 @@ def _partition_agent_impact(
         touch_info = by_home_rel.get(norm_src)
         if touch_info is None and resolved_src is not None:
             touch_info = by_resolved.get(resolved_src)
-        if touch_info is None:
+        slug = str(row["eval_case"])
+        eval_changed = slug in eval_slugs
+        if touch_info is None and not eval_changed:
             continue
 
-        touched_rule_contents[norm_src] = curr_snapshots.get(norm_src, "")
-        touched_lines = set(touch_info.get("lines") or [])
-        row_lines = set(row.get("line_numbers") or [])
         match_reasons: list[str] = []
-        if row_lines & touched_lines:
-            match_reasons.append("line_overlap")
-        if not row.get("ok"):
-            match_reasons.append(f"association_gap:{row.get('status')}")
-        if touch_info.get("deletion_hunk"):
-            match_reasons.append("deletion_hunk")
+        if touch_info is not None:
+            touched_rule_contents[norm_src] = curr_snapshots.get(norm_src, "")
+            touched_lines = set(touch_info.get("lines") or [])
+            row_lines = set(row.get("line_numbers") or [])
+            if row_lines & touched_lines:
+                match_reasons.append("line_overlap")
+            if not row.get("ok"):
+                match_reasons.append(f"association_gap:{row.get('status')}")
+            if touch_info.get("deletion_hunk"):
+                match_reasons.append("deletion_hunk")
+        if eval_changed:
+            if norm_src:
+                touched_rule_contents.setdefault(norm_src, curr_snapshots.get(norm_src, ""))
+            match_reasons.append("eval_material_changed")
         if not match_reasons:
             continue
 
-        slug = str(row["eval_case"])
         matched_rules.append({
             "rule_id": row["rule_id"],
             "eval_case": slug,
@@ -458,7 +528,9 @@ def _detect_snapshot_diff(
     curr_snapshots: dict[str, str],
 ) -> tuple[str, dict[str, dict[str, Any]], dict[Path, dict[str, Any]]]:
     auto_state = load_auto_state(state_dir)
-    prev_snapshots = auto_state.get("rule_snapshots")
+    prev_snapshots = auto_state.get("verified_rule_snapshots")
+    if not isinstance(prev_snapshots, dict) or not prev_snapshots:
+        prev_snapshots = auto_state.get("rule_snapshots")
     if not isinstance(prev_snapshots, dict) or not prev_snapshots:
         return "initial_snapshot", {}, {}
     prev_norm = {
@@ -483,7 +555,7 @@ def analyze_diff_impact(
     state_dir: Path | None = None,
     include_canary: bool = True,
 ) -> dict[str, Any]:
-    """Map changed rule files and line numbers to impacted cases, holdout deferrals, and canary."""
+    """Map changed rule files, eval materials, and line numbers to impacted cases, holdout deferrals, and canary."""
     enabled = failure_store.enabled_agents(home)
     associations = retest_runner.audit_rule_associations(home, agents=list(enabled))
     curr_snapshots = collect_rule_snapshots(home, associations=associations)
@@ -492,6 +564,25 @@ def analyze_diff_impact(
     if source_mode is None:
         source_mode, by_home_rel, by_resolved = _detect_snapshot_diff(home, state_dir, curr_snapshots)
         diff_range_used = None
+    elif diff_range is None:
+        auto_state = load_auto_state(state_dir)
+        verified_snaps = auto_state.get("verified_rule_snapshots")
+        if isinstance(verified_snaps, dict) and verified_snaps:
+            verified_norm = {
+                normalize_rel_path(k): str(v)
+                for k, v in verified_snaps.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            snap_rel = diff_text_snapshots(verified_norm, curr_snapshots)
+            if snap_rel:
+                snap_res = {(home / rel).resolve(strict=False): info for rel, info in snap_rel.items()}
+                by_home_rel, added_rel = _merge_changed_maps(by_home_rel, snap_rel)
+                by_resolved, added_res = _merge_changed_maps(by_resolved, snap_res)
+                if added_rel or added_res:
+                    source_mode = "git_plus_verified_snapshot"
+
+    evals_root = retest_runner.discover_evals_root(home)
+    changed_eval_slugs = _extract_changed_eval_slugs(home, evals_root, by_home_rel, by_resolved)
 
     rows_by_agent: dict[str, list[dict[str, Any]]] = {ag: [] for ag in enabled}
     for row in associations:
@@ -511,6 +602,7 @@ def analyze_diff_impact(
             curr_snapshots,
             touched_rule_contents,
             include_canary,
+            changed_eval_slugs=changed_eval_slugs,
         )
 
     try:
@@ -518,17 +610,18 @@ def analyze_diff_impact(
     except (FileNotFoundError, ValueError):
         env_info = {}
 
-    evals_root = retest_runner.discover_evals_root(home)
     all_planned_slugs = sorted({slug for info in per_agent.values() for slug in info["planned_cases"]})
     criteria_hashes: dict[str, str] = {}
+    prompt_hashes: dict[str, str] = {}
     for slug in all_planned_slugs:
         mat = retest_runner.resolve_case_materials(
             home, {"id": slug, "eval_case": slug}, evals_root=evals_root
         )
         criteria_hashes[slug] = retest_runner.compute_criteria_hash(mat.get("criteria_text") or "")
+        prompt_hashes[slug] = retest_runner._short_hash(mat.get("prompt_text") or "")
 
     impact_fingerprint = compute_impact_fingerprint(
-        enabled, env_info, touched_rule_contents, per_agent, criteria_hashes
+        enabled, env_info, touched_rule_contents, per_agent, criteria_hashes, prompt_hashes=prompt_hashes
     )
     total_impacted_cases = sum(len(info["impacted_cases"]) for info in per_agent.values())
     total_planned_cases = sum(len(info["planned_cases"]) for info in per_agent.values())
@@ -541,6 +634,8 @@ def analyze_diff_impact(
         "enabled_agents": list(enabled),
         "changed_files": dict(sorted(by_home_rel.items())),
         "touched_rule_files": sorted(touched_rule_contents),
+        "changed_eval_slugs": sorted(changed_eval_slugs),
+        "rule_snapshots": curr_snapshots,
         "per_agent": per_agent,
         "total_impacted_cases": total_impacted_cases,
         "total_planned_cases": total_planned_cases,

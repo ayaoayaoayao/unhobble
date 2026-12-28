@@ -39,7 +39,10 @@ DEFAULT_AUTO_MAX_CALLS = 4
 DEFAULT_ALLOWED_BRANCHES = ("main", "master")
 AUTO_STATE_FILENAME = diff_impact.AUTO_STATE_FILENAME
 BG_LOCK_FILENAME = ".auto-bg.lock"
+BG_RERUN_FILENAME = ".auto-bg.rerun"
 BG_LOG_FILENAME = "auto-bg.log"
+BG_ROTATED_LOG_FILENAME = "auto-bg.1.log"
+MAX_BG_LOG_BYTES = system_log.MAX_LOG_BYTES
 
 # Re-exported from diff_impact for 100% compatibility with CLI callers and tests.
 analyze_diff_impact = diff_impact.analyze_diff_impact
@@ -64,6 +67,69 @@ def _elapsed_ms(started: float) -> int:
 
 def _agent_label(agent: str) -> str:
     return failure_store.AGENT_LABELS.get(agent, agent)
+
+
+def _cli_prefix(home: Path | None) -> str:
+    if home is not None and (home / "host" / "run.py").is_file():
+        return "python3 -B host/run.py"
+    return "python3 -B skills/unhobble-audit/scripts/evolve_harness.py"
+
+
+def _pending_group_ablation_agents(
+    trigger_agents: list[str],
+    env_now: dict[str, dict[str, Any]],
+    auto_state: dict[str, Any],
+    force: bool,
+) -> list[str]:
+    if force:
+        return [ag for ag in trigger_agents if ag in env_now]
+    done_map = auto_state.get("group_ablated_models")
+    if not isinstance(done_map, dict):
+        done_map = {}
+    pending: list[str] = []
+    for ag in trigger_agents:
+        if ag not in env_now:
+            continue
+        norm_model = env_now[ag].get("normalized_model")
+        if norm_model and done_map.get(ag) == norm_model:
+            continue
+        pending.append(ag)
+    return pending
+
+
+def _impossible_replay_advisories(
+    state_dir: Path,
+    trigger_agents: list[str],
+    home: Path | None,
+) -> list[str]:
+    if not trigger_agents:
+        return []
+    try:
+        store = failure_store.load_failures(state_dir)
+    except Exception:
+        return []
+    unresolved_statuses = {"open", "flaky", "regressed", "provisional_pass", "untested", "needs_review"}
+    pending_by_agent: dict[str, int] = {}
+    for ag in trigger_agents:
+        count = 0
+        for case in store.get("cases") or []:
+            if not case.get("safe_to_replay"):
+                continue
+            affected = case.get("agents_affected")
+            if isinstance(affected, list) and affected and ag not in affected:
+                continue
+            st = (case.get("agent_status") or {}).get(ag, "untested")
+            if st in unresolved_statuses:
+                count += 1
+        if count > 0:
+            pending_by_agent[ag] = count
+    if not pending_by_agent:
+        return []
+    detail = "；".join(f"{_agent_label(ag)} {n} 项" for ag, n in pending_by_agent.items())
+    return [
+        f"检测到模型变更且 IMPOSSIBLE.md 仍有可复测未决项（{detail}），"
+        f"建议运行 `{_cli_prefix(home)} cycle --dry-run` 后复测（自动检查不会改动 model_state.json）。"
+    ]
 
 
 def _build_group_ablation_plan(agent: str, base_rules: str) -> dict[str, Any]:
@@ -145,8 +211,9 @@ def _make_attention_item(
     }
 
 
-def _baseline_failure_items(diag: dict[str, Any]) -> list[dict[str, str]]:
+def _baseline_failure_items(diag: dict[str, Any], home: Path | None = None) -> list[dict[str, str]]:
     """Convert static baseline diagnostic failures into actionable attention items."""
+    cli = _cli_prefix(home)
     items: list[dict[str, str]] = []
     for gap in diag.get("coverage", {}).get("association_gaps") or []:
         ag = str(gap.get("agent") or "unknown")
@@ -158,7 +225,7 @@ def _baseline_failure_items(diag: dict[str, Any]) -> list[dict[str, str]]:
                     f"状态={gap.get('status')}："
                     f"{failure_store.scrub_text(str(gap.get('gap') or '请检查规则锚点'), 220)}"
                 ),
-                next_cmd="python3 skills/unhobble-audit/scripts/evolve_harness.py baseline --check",
+                next_cmd=f"{cli} baseline --check",
             )
         )
     gd = diag.get("grader_determinism") or {}
@@ -169,7 +236,7 @@ def _baseline_failure_items(diag: dict[str, Any]) -> list[dict[str, str]]:
                 severity="regression",
                 title="判分器确定性自检未通过",
                 summary=f"波动题号：{flaky}；已中止自动验证以免误判。",
-                next_cmd="python3 skills/unhobble-audit/scripts/evolve_harness.py baseline --check",
+                next_cmd=f"{cli} baseline --check",
             )
         )
     rb = diag.get("rule_budget") or {}
@@ -183,7 +250,7 @@ def _baseline_failure_items(diag: dict[str, Any]) -> list[dict[str, str]]:
                     f"当前 {info.get('main_clause_count')} 条 > 上限 {info.get('budget_limit')} 条；"
                     "请先精简临时拐杖或下沉到 Skill/Hook。"
                 ),
-                next_cmd="python3 skills/unhobble-audit/scripts/evolve_harness.py baseline --check",
+                next_cmd=f"{cli} baseline --check",
             )
         )
     return items
@@ -204,8 +271,10 @@ def _classify_group_ablation_outcome(
     candidates: list[str],
     still_needed: list[str],
     aborted_reason: str | None,
+    home: Path | None = None,
 ) -> tuple[str, str, list[dict[str, str]]]:
     """Pure classification of packed group ablation results."""
+    cli = _cli_prefix(home)
     if aborted_reason is not None:
         return (
             "error",
@@ -215,7 +284,7 @@ def _classify_group_ablation_outcome(
                     severity="error",
                     title=f"[{_agent_label(agent)} ({agent})] 打包剥离验证执行异常",
                     summary=f"错误={aborted_reason}；已早停且未修改任何规则。",
-                    next_cmd="python3 skills/unhobble-audit/scripts/evolve_harness.py logs --component group_ablation --status error",
+                    next_cmd=f"{cli} logs --component group_ablation --status error",
                 )
             ],
         )
@@ -228,7 +297,7 @@ def _classify_group_ablation_outcome(
                     severity="action",
                     title=f"[{_agent_label(agent)} ({agent})] 打包剥离发现可精简拐杖候选：{', '.join(candidates)}",
                     summary=f"{_GROUP_ABLATION_CAVEAT}；请结合真实会话或留出集确认后由使用者决定。",
-                    next_cmd=f"python3 skills/unhobble-audit/scripts/evolve_harness.py group-ablate --agent {agent}",
+                    next_cmd=f"{cli} group-ablate --agent {agent}",
                 )
             ],
         )
@@ -244,11 +313,14 @@ def _classify_auto_check_verdict(
     holdout_deferred: dict[str, list[str]],
     aborted_reason: str | None,
     max_calls: int,
+    home: Path | None = None,
+    extra_advisories: list[str] | None = None,
 ) -> dict[str, Any]:
     """Pure classification of execution results into status, exit_code, attention, and persistence flag."""
+    cli = _cli_prefix(home)
     failed_cases = [r for r in eval_results if r["status"] == "failed"]
     review_cases = [r for r in eval_results if r["status"] == "needs_review"]
-    advisory_notes = _holdout_advisory_notes(holdout_deferred)
+    advisory_notes = _holdout_advisory_notes(holdout_deferred) + list(extra_advisories or [])
     attention_items: list[dict[str, str]] = []
 
     if exec_errors:
@@ -259,7 +331,7 @@ def _classify_auto_check_verdict(
                     severity="error",
                     title=f"[{_agent_label(ag)} ({ag})] 自动验证执行异常 `{err_row['case_id']}`",
                     summary=f"角色={err_row['role']}；错误={err_row['error']}（已早停且未修改任何规则）。",
-                    next_cmd="python3 skills/unhobble-audit/scripts/evolve_harness.py logs --component auto_check --status error",
+                    next_cmd=f"{cli} logs --component auto_check --status error",
                 )
             )
         return {
@@ -281,7 +353,7 @@ def _classify_auto_check_verdict(
                     severity="regression",
                     title=f"[{_agent_label(ag)} ({ag})] 回归失败 `{row['case_id']}`（{role_txt}）",
                     summary=checks_txt,
-                    next_cmd="python3 skills/unhobble-audit/scripts/evolve_harness.py auto-check --force",
+                    next_cmd=f"{cli} auto-check --force",
                 )
             )
         return {
@@ -305,7 +377,7 @@ def _classify_auto_check_verdict(
                 severity="action",
                 title=f"[{_agent_label(ag)} ({ag})] 需人工复核 `{row['case_id']}`",
                 summary=f"角色={row['role']}；{row['evidence']}",
-                next_cmd="python3 skills/unhobble-audit/scripts/evolve_harness.py health",
+                next_cmd=f"{cli} health",
             )
         )
     if budget_truncated:
@@ -315,7 +387,7 @@ def _classify_auto_check_verdict(
                 severity="action",
                 title=f"调用预算已达上限（max_calls={max_calls}）",
                 summary=f"以下计划用例未在本轮执行：{trunc_desc}",
-                next_cmd=f"python3 skills/unhobble-audit/scripts/evolve_harness.py auto-check --max-calls {max_calls + len(budget_truncated)}",
+                next_cmd=f"{cli} auto-check --max-calls {max_calls + len(budget_truncated)}",
             )
         )
 
@@ -455,6 +527,35 @@ def _bg_child_guard(state_dir: Path) -> Iterator[bool]:
         yield True
     finally:
         _release_bg_lock(fh, lock_path)
+
+
+def _mark_bg_rerun(state_dir: Path) -> None:
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        marker = failure_store.assert_allowed_write_path(state_dir / BG_RERUN_FILENAME, state_dir)
+        failure_store.atomic_write_text(marker, f"{failure_store.now_iso()}\n", state_dir)
+    except (OSError, PermissionError):
+        pass
+
+
+def _consume_bg_rerun(state_dir: Path) -> bool:
+    try:
+        marker = failure_store.assert_allowed_write_path(state_dir / BG_RERUN_FILENAME, state_dir)
+        if not marker.exists():
+            return False
+        marker.unlink(missing_ok=True)
+        return True
+    except (OSError, PermissionError):
+        return False
+
+
+def _rotate_bg_log_if_needed(state_dir: Path, bg_log: Path) -> None:
+    try:
+        if bg_log.is_file() and bg_log.stat().st_size >= MAX_BG_LOG_BYTES:
+            rotated = failure_store.assert_allowed_write_path(state_dir / BG_ROTATED_LOG_FILENAME, state_dir)
+            os.replace(str(bg_log), str(rotated))
+    except (OSError, PermissionError):
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -643,7 +744,7 @@ def run_group_ablation(
         else max(0, (2 * len(cases) * eff_repeats) - calls_used)
     )
     status, reason, attention_items = _classify_group_ablation_outcome(
-        agent, candidates, still_needed, aborted_reason
+        agent, candidates, still_needed, aborted_reason, home=home
     )
     duration_ms = _elapsed_ms(started)
     ablation_fp = hashlib.sha256(
@@ -710,17 +811,6 @@ def _finish_auto_check(
 ) -> dict[str, Any]:
     """Emit structured log event, optionally update health & latest report, and return result dict."""
     duration_ms = _elapsed_ms(started)
-    system_log.log_event(
-        state_dir, event=event, component="auto_check", status=status, run_id=run_id,
-        duration_ms=duration_ms, calls_used=calls_used, calls_saved=calls_saved,
-        reason=reason, details=details,
-    )
-    if update_health and not dry_run:
-        system_log.record_health(
-            state_dir, component="auto_check", status=status, run_id=run_id,
-            calls_used=calls_used, calls_saved=calls_saved, reason=reason,
-            error=error, fingerprint=fingerprint, attention_items=health_attention,
-        )
     payload: dict[str, Any] = {
         "run_id": run_id, "status": status, "exit_code": exit_code, "reason": reason,
         "branch": current_branch, "dry_run": dry_run, "duration_ms": duration_ms,
@@ -737,6 +827,17 @@ def _finish_auto_check(
     }
     if write_report and not dry_run:
         _write_auto_check_report(state_dir, payload)
+    if update_health and not dry_run:
+        system_log.record_health(
+            state_dir, component="auto_check", status=status, run_id=run_id,
+            calls_used=calls_used, calls_saved=calls_saved, reason=reason,
+            error=error, fingerprint=fingerprint, attention_items=health_attention,
+        )
+    system_log.log_event(
+        state_dir, event=event, component="auto_check", status=status, run_id=run_id,
+        duration_ms=duration_ms, calls_used=calls_used, calls_saved=calls_saved,
+        reason=reason, details=details,
+    )
     return payload
 
 
@@ -792,7 +893,7 @@ def _run_baseline_gate(
             **common,
         )
 
-    baseline_issues = _baseline_failure_items(diag)
+    baseline_issues = _baseline_failure_items(diag, home=home)
     if baseline_issues:
         return diag, _finish_auto_check(
             state_dir, event="baseline_check_failed", status="regression_detected", exit_code=1,
@@ -814,11 +915,13 @@ def _collect_change_context(
     *,
     diff_range: str | None,
     include_canary: bool,
+    include_group_ablation_on_model_change: bool,
+    force: bool,
     current_branch: str | None,
     diag: dict[str, Any],
     common: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Phase 4: Detect model changes and map rule diff impact."""
+    """Phase 4: Detect model changes, pending group ablations, pre-eval snapshots, and rule/eval diff impact."""
     try:
         env_now = retest_runner.collect_agent_environment(home)
         model_changes = retest_runner.detect_model_changes(
@@ -836,14 +939,27 @@ def _collect_change_context(
             error=err_msg, **common,
         )
 
+    auto_state = diff_impact.load_auto_state(state_dir)
     trigger_agents = list(model_changes.get("trigger_agents") or [])
+    pending_ga_agents = (
+        _pending_group_ablation_agents(trigger_agents, env_now, auto_state, force)
+        if include_group_ablation_on_model_change
+        else []
+    )
+    pre_eval_snapshots = (
+        dict(impact["rule_snapshots"])
+        if isinstance(impact.get("rule_snapshots"), dict)
+        else diff_impact.collect_rule_snapshots(home)
+    )
     holdout_deferred = {
         ag: list(info["holdout_deferred"])
         for ag, info in impact["per_agent"].items()
         if info["holdout_deferred"]
     }
+    impossible_advisories = _impossible_replay_advisories(state_dir, trigger_agents, home)
+    advisory_notes = _holdout_advisory_notes(holdout_deferred) + impossible_advisories
     check_fp = impact["impact_fingerprint"]
-    needs_llm = bool(impact["total_planned_cases"] > 0 or trigger_agents)
+    needs_llm = bool(impact["total_planned_cases"] > 0 or (include_group_ablation_on_model_change and pending_ga_agents))
 
     system_log.log_event(
         state_dir, event="diff_impact_analyzed", component="auto_check",
@@ -852,14 +968,17 @@ def _collect_change_context(
         details={
             "source_mode": impact["source_mode"], "diff_range_used": impact["diff_range_used"],
             "total_planned_cases": impact["total_planned_cases"], "trigger_agents": trigger_agents,
+            "pending_group_ablation_agents": pending_ga_agents,
+            "changed_eval_slugs": impact.get("changed_eval_slugs") or [],
             "fingerprint": check_fp,
         },
     )
     return {
         "env_now": env_now, "model_changes": model_changes, "impact": impact,
-        "trigger_agents": trigger_agents, "holdout_deferred": holdout_deferred,
-        "advisory_notes": _holdout_advisory_notes(holdout_deferred),
-        "check_fp": check_fp, "needs_llm": needs_llm,
+        "auto_state": auto_state, "pre_eval_snapshots": pre_eval_snapshots,
+        "trigger_agents": trigger_agents, "pending_ga_agents": pending_ga_agents,
+        "holdout_deferred": holdout_deferred, "impossible_advisories": impossible_advisories,
+        "advisory_notes": advisory_notes, "check_fp": check_fp, "needs_llm": needs_llm,
     }, None
 
 
@@ -876,6 +995,7 @@ def _handle_no_impact_or_skip(
 ) -> dict[str, Any] | None:
     """Phases 5-8: Handle no-impact, SHA-256 dedup, dry-run, and missing-adapter alarm."""
     check_fp, holdout_deferred = ctx["check_fp"], ctx["holdout_deferred"]
+    auto_state = ctx["auto_state"]
     shared = dict(
         current_branch=current_branch, fingerprint=check_fp, baseline=diag,
         model_changes=ctx["model_changes"], impact=ctx["impact"],
@@ -883,18 +1003,25 @@ def _handle_no_impact_or_skip(
     )
 
     if not ctx["needs_llm"]:
-        if not common["dry_run"]:
-            _save_auto_state(state_dir, {"rule_snapshots": diff_impact.collect_rule_snapshots(home)})
+        if not common["dry_run"] and not auto_state.get("verified_rule_snapshots") and not holdout_deferred:
+            if system_log.summarize_health(state_dir)["health_state"] not in ("attention_needed", "degraded"):
+                _save_auto_state(
+                    state_dir,
+                    {
+                        "verified_rule_snapshots": ctx["pre_eval_snapshots"],
+                        "rule_snapshots": ctx["pre_eval_snapshots"],
+                    },
+                )
         reason = "holdout_only_impact_deferred" if holdout_deferred else "no_impact_and_no_model_change"
         return _finish_auto_check(
             state_dir, event="auto_check_dry_run" if common["dry_run"] else "auto_check_finished",
-            status="ok_green", exit_code=0, reason=reason, health_attention=[],
+            status="skipped_no_impact", exit_code=0, reason=reason, health_attention=None,
+            update_health=not common["dry_run"],
             details={"fingerprint": check_fp, "holdout_deferred": holdout_deferred},
             write_report=True, **shared,
         )
 
-    auto_state = diff_impact.load_auto_state(state_dir)
-    if not force and auto_state.get("last_verified_fingerprint") == check_fp:
+    if not force and not ctx["pending_ga_agents"] and auto_state.get("last_verified_fingerprint") == check_fp:
         saved_calls = max(1, ctx["impact"]["total_planned_cases"])
         return _finish_auto_check(
             state_dir, event="auto_check_dedup_skipped", status="skipped_dedup", exit_code=0,
@@ -908,25 +1035,26 @@ def _handle_no_impact_or_skip(
                 home, state_dir, ag, dry_run=True, repeats=1,
                 max_calls=common["max_calls"], run_id=common["run_id"],
             )
-            for ag in (ctx["trigger_agents"] if include_group_ablation_on_model_change else [])
+            for ag in (ctx["pending_ga_agents"] if include_group_ablation_on_model_change else [])
             if ag in ctx["env_now"]
         ]
         return _finish_auto_check(
             state_dir, event="auto_check_dry_run", status="ok_green", exit_code=0, reason="dry_run",
             group_ablation=ga_plans, update_health=False,
             details={"fingerprint": check_fp, "total_planned_cases": ctx["impact"]["total_planned_cases"],
-                     "trigger_agents": ctx["trigger_agents"]},
+                     "trigger_agents": ctx["trigger_agents"], "pending_group_ablation_agents": ctx["pending_ga_agents"]},
             **shared,
         )
 
     if not retest_runner.configured_adapter():
+        cli = _cli_prefix(home)
         reason = "UNHOBBLE_ADAPTER is unset; static baseline passed but LLM impact check skipped"
         att = [
             _make_attention_item(
                 severity="warning",
                 title="未配置 UNHOBBLE_ADAPTER，LLM 影响复测已跳过",
                 summary="静态基线检查已通过，但受影响规则/模型变更未执行行为复测（不记为绿灯）。",
-                next_cmd="export UNHOBBLE_ADAPTER='<adapter-cmd>' && python3 skills/unhobble-audit/scripts/evolve_harness.py auto-check --force",
+                next_cmd=f"export UNHOBBLE_ADAPTER='<adapter-cmd>' && {cli} auto-check --force",
             )
         ]
         return _finish_auto_check(
@@ -1101,9 +1229,9 @@ def _execute_auto_eval_phase(
 
     group_ablation_reports: list[dict[str, Any]] = []
     has_eval_fail = any(r["status"] == "failed" for r in eval_results)
-    if aborted_reason is None and not has_eval_fail and ctx["trigger_agents"] and include_group_ablation_on_model_change:
+    if aborted_reason is None and not has_eval_fail and ctx["pending_ga_agents"] and include_group_ablation_on_model_change:
         ga_reports, ga_used, ga_errors, ga_abort = _run_model_change_group_ablations(
-            home, state_dir, ctx["trigger_agents"], ctx["env_now"], eff_max_calls - calls_used, common["run_id"]
+            home, state_dir, ctx["pending_ga_agents"], ctx["env_now"], eff_max_calls - calls_used, common["run_id"]
         )
         group_ablation_reports.extend(ga_reports)
         calls_used += ga_used
@@ -1124,19 +1252,31 @@ def _execute_auto_eval_phase(
     verdict = _classify_auto_check_verdict(
         eval_results=eval_results, exec_errors=exec_errors, budget_truncated=budget_truncated,
         group_ablation_reports=group_ablation_reports, holdout_deferred=ctx["holdout_deferred"],
-        aborted_reason=aborted_reason, max_calls=eff_max_calls,
+        aborted_reason=aborted_reason, max_calls=eff_max_calls, home=home,
+        extra_advisories=ctx["impossible_advisories"],
     )
+    state_updates: dict[str, Any] = {}
     if verdict["fully_verified"]:
-        _save_auto_state(
-            state_dir,
-            {
-                "last_verified_fingerprint": ctx["check_fp"],
-                "last_verified_green_at": failure_store.now_iso(),
-                "last_run_id": common["run_id"],
-                "last_status": verdict["status"],
-                "rule_snapshots": diff_impact.collect_rule_snapshots(home),
-            },
-        )
+        state_updates.update({
+            "last_verified_fingerprint": ctx["check_fp"],
+            "last_verified_green_at": failure_store.now_iso(),
+            "last_run_id": common["run_id"],
+            "last_status": verdict["status"],
+            "verified_rule_snapshots": ctx["pre_eval_snapshots"],
+            "rule_snapshots": ctx["pre_eval_snapshots"],
+        })
+    completed_ga = {
+        g["agent"]: ctx["env_now"][g["agent"]]["normalized_model"]
+        for g in group_ablation_reports
+        if g.get("status") != "error" and g.get("agent") in ctx["env_now"]
+        and ctx["env_now"][g["agent"]].get("normalized_model")
+    }
+    if completed_ga:
+        existing_done = dict(ctx["auto_state"].get("group_ablated_models") or {})
+        existing_done.update(completed_ga)
+        state_updates["group_ablated_models"] = existing_done
+    if state_updates:
+        _save_auto_state(state_dir, state_updates)
 
     return _finish_auto_check(
         state_dir,
@@ -1171,6 +1311,68 @@ def _execute_auto_eval_phase(
     )
 
 
+def _run_auto_check_once(
+    home: Path,
+    state_dir: Path,
+    *,
+    diff_range: str | None,
+    branch: str | None,
+    allowed_branches: tuple[str, ...],
+    all_branches: bool,
+    max_calls: int,
+    include_canary: bool,
+    include_group_ablation_on_model_change: bool,
+    dry_run: bool,
+    force: bool,
+    quiet_on_pass: bool,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    run_id = system_log.make_run_id(prefix="auto")
+    eff_max_calls = max(0, int(max_calls))
+    common = dict(
+        started=started, run_id=run_id, max_calls=eff_max_calls,
+        dry_run=dry_run, quiet_on_pass=quiet_on_pass,
+    )
+    system_log.log_event(
+        state_dir, event="auto_check_started", component="auto_check", status="ok_green",
+        run_id=run_id,
+        details={"dry_run": dry_run, "force": force, "max_calls": eff_max_calls, "diff_range": diff_range},
+    )
+
+    current_branch, skip_res = _check_preconditions(
+        home, state_dir, branch=branch, allowed_branches=allowed_branches,
+        all_branches=all_branches, common=common,
+    )
+    if skip_res is not None:
+        return skip_res
+
+    diag, base_res = _run_baseline_gate(home, state_dir, current_branch=current_branch, common=common)
+    if base_res is not None or diag is None:
+        return base_res  # type: ignore[return-value]
+
+    ctx, ctx_res = _collect_change_context(
+        home, state_dir, diff_range=diff_range, include_canary=include_canary,
+        include_group_ablation_on_model_change=include_group_ablation_on_model_change,
+        force=force, current_branch=current_branch, diag=diag, common=common,
+    )
+    if ctx_res is not None or ctx is None:
+        return ctx_res  # type: ignore[return-value]
+
+    short_circuit = _handle_no_impact_or_skip(
+        home, state_dir, ctx=ctx, force=force,
+        include_group_ablation_on_model_change=include_group_ablation_on_model_change,
+        current_branch=current_branch, diag=diag, common=common,
+    )
+    if short_circuit is not None:
+        return short_circuit
+
+    return _execute_auto_eval_phase(
+        home, state_dir, ctx=ctx, current_branch=current_branch, diag=diag,
+        include_group_ablation_on_model_change=include_group_ablation_on_model_change,
+        common=common,
+    )
+
+
 def run_auto_check(
     home: Path,
     state_dir: Path,
@@ -1187,58 +1389,32 @@ def run_auto_check(
     quiet_on_pass: bool = False,
 ) -> dict[str, Any]:
     """Run the full-auto verification pipeline with zero rule mutations and full telemetry."""
-    started = time.monotonic()
-    run_id = system_log.make_run_id(prefix="auto")
-    eff_max_calls = max(0, int(max_calls))
-    common = dict(
-        started=started, run_id=run_id, max_calls=eff_max_calls,
-        dry_run=dry_run, quiet_on_pass=quiet_on_pass,
-    )
-
     with _bg_child_guard(state_dir) as lock_acquired:
         if not lock_acquired:
             return _finish_auto_check(
                 state_dir, event="background_coalesced", status="skipped_dedup",
-                exit_code=0, reason="background_lock_contended", update_health=False, **common,
+                exit_code=0, reason="background_lock_contended", update_health=False,
+                started=time.monotonic(), run_id=system_log.make_run_id(prefix="auto"),
+                max_calls=max(0, int(max_calls)), dry_run=dry_run, quiet_on_pass=quiet_on_pass,
             )
 
-        system_log.log_event(
-            state_dir, event="auto_check_started", component="auto_check", status="ok_green",
-            run_id=run_id,
-            details={"dry_run": dry_run, "force": force, "max_calls": eff_max_calls, "diff_range": diff_range},
-        )
-
-        current_branch, skip_res = _check_preconditions(
-            home, state_dir, branch=branch, allowed_branches=allowed_branches,
-            all_branches=all_branches, common=common,
-        )
-        if skip_res is not None:
-            return skip_res
-
-        diag, base_res = _run_baseline_gate(home, state_dir, current_branch=current_branch, common=common)
-        if base_res is not None or diag is None:
-            return base_res  # type: ignore[return-value]
-
-        ctx, ctx_res = _collect_change_context(
-            home, state_dir, diff_range=diff_range, include_canary=include_canary,
-            current_branch=current_branch, diag=diag, common=common,
-        )
-        if ctx_res is not None or ctx is None:
-            return ctx_res  # type: ignore[return-value]
-
-        short_circuit = _handle_no_impact_or_skip(
-            home, state_dir, ctx=ctx, force=force,
-            include_group_ablation_on_model_change=include_group_ablation_on_model_change,
-            current_branch=current_branch, diag=diag, common=common,
-        )
-        if short_circuit is not None:
-            return short_circuit
-
-        return _execute_auto_eval_phase(
-            home, state_dir, ctx=ctx, current_branch=current_branch, diag=diag,
-            include_group_ablation_on_model_change=include_group_ablation_on_model_change,
-            common=common,
-        )
+        is_bg_child = os.environ.get(_BG_CHILD_ENV_VAR) == "1"
+        max_passes = 2 if is_bg_child else 1
+        result: dict[str, Any] | None = None
+        for pass_idx in range(max_passes):
+            result = _run_auto_check_once(
+                home, state_dir, diff_range=diff_range, branch=branch,
+                allowed_branches=allowed_branches, all_branches=all_branches,
+                max_calls=max_calls, include_canary=include_canary,
+                include_group_ablation_on_model_change=include_group_ablation_on_model_change,
+                dry_run=dry_run, force=force if pass_idx == 0 else False,
+                quiet_on_pass=quiet_on_pass,
+            )
+            if not is_bg_child or pass_idx + 1 >= max_passes:
+                break
+            if not _consume_bg_rerun(state_dir):
+                break
+        return result  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -1261,17 +1437,19 @@ def spawn_background_auto_check(
 
     lock_fh = _try_acquire_bg_lock(lock_path)
     if lock_fh is None:
+        _mark_bg_rerun(state_dir)
         system_log.log_event(
             state_dir, event="background_coalesced", component="auto_check",
-            status="skipped_dedup", run_id=run_id, reason="already_running",
+            status="skipped_dedup", run_id=run_id, reason="already_running_rerun_marked",
         )
-        return {"spawned": False, "reason": "already_running", "log_path": str(bg_log)}
+        return {"spawned": False, "reason": "already_running", "rerun_marked": True, "log_path": str(bg_log)}
 
     cmd = list(runner_cmd) + ["auto-check", "--quiet-on-pass"] + list(extra_args or [])
     child_env = dict(os.environ)
     child_env[_BG_CHILD_ENV_VAR] = "1"
     log_fh = None
     try:
+        _rotate_bg_log_if_needed(state_dir, bg_log)
         log_fh = open(bg_log, "ab")
         if sys.platform != "win32":
             child_env[_BG_LOCK_FD_ENV_VAR] = str(lock_fh.fileno())
@@ -1302,9 +1480,22 @@ def spawn_background_auto_check(
         if lock_fh is not None:
             _release_bg_lock(lock_fh, lock_path)
         err_reason = f"spawn_failed:{type(exc).__name__}"
+        cli = _cli_prefix(home)
+        att = [
+            _make_attention_item(
+                severity="error",
+                title="后台自动验证进程启动失败",
+                summary=f"错误={err_reason}；请查看系统日志并手动执行一次 auto-check 排查。",
+                next_cmd=f"{cli} logs --component auto_check --status error",
+            )
+        ]
         system_log.log_event(
             state_dir, event="background_spawn_failed", component="auto_check",
             status="error", run_id=run_id, reason=err_reason,
+        )
+        system_log.record_health(
+            state_dir, component="auto_check", status="error", run_id=run_id,
+            reason=err_reason, error=err_reason, attention_items=att,
         )
         return {"spawned": False, "reason": err_reason, "log_path": str(bg_log)}
     finally:

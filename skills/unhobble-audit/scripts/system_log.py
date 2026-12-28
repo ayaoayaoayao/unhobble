@@ -222,11 +222,12 @@ def _next_component_health(
     else:
         next_attention = _sanitize_attention_items(prev.get("attention_items"))
 
-    clean_error = (
-        failure_store.scrub_text(str(error), max_chars=failure_store.MAX_EVIDENCE_CHARS) or None
-        if error is not None
-        else None
-    )
+    if error is not None:
+        clean_error = failure_store.scrub_text(str(error), max_chars=failure_store.MAX_EVIDENCE_CHARS) or None
+    elif status in _COMPLETED_RUN_STATUSES:
+        clean_error = None
+    else:
+        clean_error = prev.get("last_error")
     clean_fingerprint = (
         failure_store.scrub_text(str(fingerprint), max_chars=120) or None
         if fingerprint is not None
@@ -282,7 +283,7 @@ def _collect_active_attention_entries(health: dict[str, Any]) -> list[dict[str, 
             })
 
         existing_severities = {item["severity"] for item in explicit_items}
-        if last_status == "error" and "error" not in existing_severities:
+        if (last_status == "error" or _nonneg_int(comp.get("consecutive_errors")) > 0) and "error" not in existing_severities:
             err_detail = last_error or last_reason or "上次运行发生错误，请查看系统日志定位原因。"
             collected.append({
                 "component": clean_comp,
@@ -293,7 +294,10 @@ def _collect_active_attention_entries(health: dict[str, Any]) -> list[dict[str, 
                 "last_run_at": last_run_at,
                 "last_run_id": last_run_id,
             })
-        elif last_status == "skipped_no_adapter" and not existing_severities.intersection({"warning", "action", "error"}):
+        elif (
+            (last_status == "skipped_no_adapter" or _nonneg_int(comp.get("consecutive_no_adapter_skips")) > 0)
+            and not existing_severities.intersection({"warning", "action", "error"})
+        ):
             skip_count = max(1, _nonneg_int(comp.get("consecutive_no_adapter_skips")))
             reason_detail = last_reason or "未配置 UNHOBBLE_ADAPTER，LLM 影响复测被跳过（静态基线不代表行为验证通过）。"
             collected.append({

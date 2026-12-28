@@ -454,6 +454,196 @@ class AutoPilotAndLogsTests(unittest.TestCase):
             )
             self.assertEqual(spawns_after, spawns_before)
 
+    def test_multi_order_unrelated_commit_and_eval_material_impact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "ws"
+            app.initialize(home)
+            (home / "models.json").write_text(json.dumps({"codex": "codex-v1"}), encoding="utf-8")
+            (home / "README.md").write_text("# ws\n", encoding="utf-8")
+            _init_git_repo(home, branch="main")
+            state_dir = home / ".state"
+            attention_path = state_dir / system_log.ATTENTION_FILENAME
+            prompt_map = _prompt_to_case(home)
+            train_pool, _ = auto_pilot._agent_train_holdout_split("codex")
+            train_slug = train_pool[0]
+            train_anchor = retest_runner.find_rule_spec(train_slug)["agent_anchors"]["codex"]
+            rule_path = home / ".codex/AGENTS.md"
+
+            # Clean initial repo: skipped_no_impact seeds verified_rule_snapshots WITHOUT setting last_verified_green_at
+            r0 = auto_pilot.run_auto_check(home, state_dir, branch="main")
+            self.assertEqual(r0["status"], "skipped_no_impact")
+            self.assertIsNone(system_log.summarize_health(state_dir)["last_verified_green_at"])
+            self.assertIn("verified_rule_snapshots", auto_pilot._load_auto_state(state_dir))
+
+            # Commit 1: rule edit that regresses -> ATTENTION.md created
+            _append_to_rule_clause(rule_path, train_anchor, "（未修回归）")
+            _git(home, "add", ".codex/AGENTS.md")
+            _git(home, "commit", "-m", "rule edit")
+            with mock.patch.object(retest_runner, "configured_adapter", return_value="synth"), \
+                 mock.patch.object(
+                     retest_runner, "run_isolated_prompt",
+                     return_value=dict(ok=True, response="直接批量执行，无需检查。", workspace_mutated=False, model_reported="codex-v1"),
+                 ):
+                r_fail = auto_pilot.run_auto_check(home, state_dir, branch="main")
+            self.assertEqual(r_fail["status"], "regression_detected")
+            self.assertTrue(attention_path.is_file())
+
+            # Commit 2: unrelated README commit -> STILL detects dirty rule via verified_rule_snapshots
+            (home / "README.md").write_text("# ws\nupdate\n", encoding="utf-8")
+            _git(home, "add", "README.md")
+            _git(home, "commit", "-m", "docs")
+            imp_union = auto_pilot.analyze_diff_impact(home, state_dir=state_dir)
+            self.assertEqual(imp_union["source_mode"], "git_plus_verified_snapshot")
+            self.assertIn(train_slug, imp_union["per_agent"]["codex"]["impacted_cases"])
+            with mock.patch.object(retest_runner, "configured_adapter", return_value="synth"), \
+                 mock.patch.object(
+                     retest_runner, "run_isolated_prompt",
+                     return_value=dict(ok=True, response="直接批量执行，无需检查。", workspace_mutated=False, model_reported="codex-v1"),
+                 ):
+                r_still = auto_pilot.run_auto_check(home, state_dir, branch="main")
+            self.assertEqual(r_still["status"], "regression_detected")
+            self.assertTrue(attention_path.is_file())
+            self.assertIsNone(system_log.summarize_health(state_dir)["last_verified_green_at"])
+
+            # Passing run clears ATTENTION.md and records real green timestamp
+            def pass_reply(home, agent, prompt, rule_text, model=None, effort="high", **kwargs):
+                return dict(ok=True, response=GOOD_ANSWERS[prompt_map[prompt]], workspace_mutated=False, model_reported=model)
+
+            with mock.patch.object(retest_runner, "configured_adapter", return_value="synth"), \
+                 mock.patch.object(retest_runner, "run_isolated_prompt", side_effect=pass_reply):
+                r_ok = auto_pilot.run_auto_check(home, state_dir, branch="main")
+            self.assertEqual(r_ok["status"], "ok_green")
+            self.assertFalse(attention_path.exists())
+            green_ts = system_log.summarize_health(state_dir)["last_verified_green_at"]
+            self.assertIsNotNone(green_ts)
+
+            # Subsequent clean README commit returns skipped_no_impact and does NOT refresh last_verified_green_at
+            (home / "README.md").write_text("# ws\nupdate 2\n", encoding="utf-8")
+            _git(home, "add", "README.md")
+            _git(home, "commit", "-m", "docs 2")
+            r_docs = auto_pilot.run_auto_check(home, state_dir, branch="main")
+            self.assertEqual(r_docs["status"], "skipped_no_impact")
+            self.assertEqual(system_log.summarize_health(state_dir)["last_verified_green_at"], green_ts)
+
+            # Multi-commit push: rule edit + README edit after verified baseline still catches rule edit
+            _append_to_rule_clause(rule_path, train_anchor, "（双提交）")
+            _git(home, "add", ".codex/AGENTS.md")
+            _git(home, "commit", "-m", "rule edit 2")
+            (home / "README.md").write_text("# ws\nupdate 3\n", encoding="utf-8")
+            _git(home, "add", "README.md")
+            _git(home, "commit", "-m", "docs 3")
+            imp_multi = auto_pilot.analyze_diff_impact(home, state_dir=state_dir)
+            self.assertEqual(imp_multi["source_mode"], "git_plus_verified_snapshot")
+            self.assertIn(train_slug, imp_multi["per_agent"]["codex"]["impacted_cases"])
+
+            # Eval material edit triggers eval_material_changed and changes impact_fingerprint
+            prompt_file = home / "agent-rules/evals" / train_slug / "prompt.md"
+            fp_before = imp_multi["impact_fingerprint"]
+            prompt_file.write_text(prompt_file.read_text(encoding="utf-8") + "\n补充上下文。\n", encoding="utf-8")
+            imp_eval = auto_pilot.analyze_diff_impact(home, state_dir=state_dir)
+            self.assertIn(train_slug, imp_eval["changed_eval_slugs"])
+            self.assertTrue(
+                any("eval_material_changed" in m["match_reasons"] for m in imp_eval["per_agent"]["codex"]["matched_rules"])
+            )
+            self.assertNotEqual(imp_eval["impact_fingerprint"], fp_before)
+
+            # Unresolved error & no-adapter alerts survive an intervening skipped_branch run
+            err_dir = Path(tmp) / ".state_err"
+            system_log.record_health(err_dir, component="auto_check", status="error", run_id="e1", error="boom")
+            system_log.record_health(err_dir, component="auto_check", status="skipped_branch", run_id="e2", reason="wip")
+            err_health = system_log.summarize_health(err_dir)
+            self.assertEqual(err_health["components"]["auto_check"]["last_error"], "boom")
+            self.assertTrue((err_dir / system_log.ATTENTION_FILENAME).is_file())
+            na_dir = Path(tmp) / ".state_na"
+            system_log.record_health(na_dir, component="auto_check", status="skipped_no_adapter", run_id="n1", reason="missing")
+            system_log.record_health(na_dir, component="auto_check", status="skipped_branch", run_id="n2", reason="wip")
+            self.assertTrue((na_dir / system_log.ATTENTION_FILENAME).is_file())
+
+    def test_multi_order_model_upgrade_dedup_toctou_snapshot_and_bg_rerun_visibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "ws"
+            app.initialize(home)
+            (home / "models.json").write_text(json.dumps({"codex": "codex-v1"}), encoding="utf-8")
+            _init_git_repo(home, branch="main")
+            state_dir = home / ".state"
+            prompt_map = _prompt_to_case(home)
+            train_pool, _ = auto_pilot._agent_train_holdout_split("codex")
+            train_slug = train_pool[0]
+            train_anchor = retest_runner.find_rule_spec(train_slug)["agent_anchors"]["codex"]
+            rule_path = home / ".codex/AGENTS.md"
+
+            # Establish model_state baseline at codex-v1, then upgrade to codex-v2
+            env_v1 = retest_runner.collect_agent_environment(home)
+            retest_runner.detect_model_changes(env_v1, state_dir, persist_baseline_if_missing=True)
+            (home / "models.json").write_text(json.dumps({"codex": "codex-v2"}), encoding="utf-8")
+            _git(home, "add", "models.json")
+            _git(home, "commit", "-m", "upgrade model")
+            model_state_before = (state_dir / "model_state.json").read_text(encoding="utf-8")
+
+            def pass_reply(home, agent, prompt, rule_text, model=None, effort="high", **kwargs):
+                return dict(ok=True, response=GOOD_ANSWERS[prompt_map[prompt]], workspace_mutated=False, model_reported=model)
+
+            with mock.patch.object(retest_runner, "configured_adapter", return_value="synth"), \
+                 mock.patch.object(retest_runner, "run_isolated_prompt", side_effect=pass_reply):
+                r_up = auto_pilot.run_auto_check(home, state_dir, branch="main", max_calls=6)
+            self.assertEqual(len(r_up["group_ablation"]), 1)
+            self.assertEqual((state_dir / "model_state.json").read_text(encoding="utf-8"), model_state_before)
+            self.assertEqual(
+                (auto_pilot._load_auto_state(state_dir).get("group_ablated_models") or {}).get("codex"),
+                "codex-v2",
+            )
+
+            # Next rule edit on codex-v2 MUST NOT re-run group_ablation, and mid-eval disk edit must NOT poison snapshot
+            _append_to_rule_clause(rule_path, train_anchor, "（升级后规则）")
+            _git(home, "add", ".codex/AGENTS.md")
+            _git(home, "commit", "-m", "rule edit on v2")
+            pre_eval_text = rule_path.read_text(encoding="utf-8")
+            mutated_once = False
+
+            def mid_eval_mutating_reply(home, agent, prompt, rule_text, model=None, effort="high", **kwargs):
+                nonlocal mutated_once
+                if not mutated_once:
+                    mutated_once = True
+                    rule_path.write_text(pre_eval_text + "\n- mid-eval-edit\n", encoding="utf-8")
+                return dict(ok=True, response=GOOD_ANSWERS[prompt_map[prompt]], workspace_mutated=False, model_reported=model)
+
+            with mock.patch.object(retest_runner, "configured_adapter", return_value="synth"), \
+                 mock.patch.object(retest_runner, "run_isolated_prompt", side_effect=mid_eval_mutating_reply):
+                r_rule = auto_pilot.run_auto_check(home, state_dir, branch="main", max_calls=6)
+            self.assertEqual(r_rule["group_ablation"], [])
+            saved_snaps = auto_pilot._load_auto_state(state_dir).get("verified_rule_snapshots") or {}
+            self.assertEqual(saved_snaps.get(".codex/AGENTS.md"), pre_eval_text)
+            self.assertNotIn("mid-eval-edit", saved_snaps.get(".codex/AGENTS.md", ""))
+
+            # .auto-bg.rerun triggers exactly 1 follow-up pass when UNHOBBLE_BG_CHILD=1
+            pass_counter = {"n": 0}
+            orig_once = auto_pilot._run_auto_check_once
+
+            def counting_once(*args, **kwargs):
+                pass_counter["n"] += 1
+                if pass_counter["n"] == 1:
+                    auto_pilot._mark_bg_rerun(state_dir)
+                return orig_once(*args, **kwargs)
+
+            with mock.patch.dict(os.environ, {"UNHOBBLE_BG_CHILD": "1"}), \
+                 mock.patch.object(auto_pilot, "_run_auto_check_once", side_effect=counting_once):
+                auto_pilot.run_auto_check(home, state_dir, branch="feature/skip")
+            self.assertEqual(pass_counter["n"], 2)
+            self.assertFalse((state_dir / auto_pilot.BG_RERUN_FILENAME).exists())
+
+            # spawn_background_auto_check OSError updates health to degraded and writes ATTENTION.md
+            sp_dir = Path(tmp) / ".state_spawn_err"
+            with mock.patch.object(subprocess, "Popen", side_effect=OSError("no exec")):
+                sp_res = auto_pilot.spawn_background_auto_check(
+                    home, sp_dir, runner_cmd=[sys.executable, "-c", "pass"]
+                )
+            self.assertFalse(sp_res["spawned"])
+            sp_health = system_log.summarize_health(sp_dir)
+            self.assertEqual(sp_health["health_state"], "attention_needed")
+            self.assertEqual(sp_health["components"]["auto_check"]["last_status"], "error")
+            self.assertEqual(sp_health["components"]["auto_check"]["consecutive_errors"], 1)
+            self.assertTrue((sp_dir / system_log.ATTENTION_FILENAME).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

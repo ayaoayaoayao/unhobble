@@ -1261,7 +1261,11 @@ def main(argv: list[str] | None = None) -> int:
             persist=True,
         )
         rounds = result.get("rounds") or []
-        all_plumbing_err = bool(rounds) and all(r.get("reason_code") == "plumbing_or_model_unverified" for r in rounds)
+        base_res = result.get("baseline") or {}
+        base_plumbing_err = bool(base_res.get("plumbing_errors") or base_res.get("unverified_models"))
+        all_plumbing_err = base_plumbing_err or (
+            bool(rounds) and all(r.get("reason_code") == "plumbing_or_model_unverified" for r in rounds)
+        )
         _emit_system_log(
             state_dir,
             component="hillclimb",
@@ -1338,19 +1342,36 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"后台自动验证启动失败：{spawn_res.get('reason', 'unknown')}")
             return 0 if ok_handoff else 1
 
-        result = auto_pilot.run_auto_check(
-            home,
-            state_dir,
-            diff_range=args.diff_range,
-            branch=args.branch,
-            all_branches=args.all_branches,
-            max_calls=args.max_calls,
-            include_canary=not args.no_canary,
-            include_group_ablation_on_model_change=not args.no_group_ablation,
-            dry_run=args.dry_run,
-            force=args.force,
-            quiet_on_pass=args.quiet_on_pass,
-        )
+        try:
+            result = auto_pilot.run_auto_check(
+                home,
+                state_dir,
+                diff_range=args.diff_range,
+                branch=args.branch,
+                all_branches=args.all_branches,
+                max_calls=args.max_calls,
+                include_canary=not args.no_canary,
+                include_group_ablation_on_model_change=not args.no_group_ablation,
+                dry_run=args.dry_run,
+                force=args.force,
+                quiet_on_pass=args.quiet_on_pass,
+            )
+        except Exception as exc:
+            if os.environ.get("UNHOBBLE_BG_CHILD") != "1":
+                raise
+            err_msg = f"background_crash:{type(exc).__name__}:{failure_store.scrub_text(str(exc), 160)}"
+            _emit_system_log(
+                state_dir,
+                component="auto_check",
+                event="background_crashed",
+                status="error",
+                started=cmd_started,
+                reason=err_msg,
+                error=err_msg,
+                update_health=True,
+            )
+            print(err_msg)
+            return 1
         if args.quiet_on_pass and result.get("status") in _QUIET_PASS_STATUSES:
             return int(result.get("exit_code", 0))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else auto_pilot.format_auto_check_markdown(result))
