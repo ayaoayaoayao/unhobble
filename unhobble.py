@@ -340,22 +340,14 @@ fi
 
 _HOST_README_TEMPLATE = '''# agent-rules
 
-单向依赖：本仓库（私有）→ 固定版本的公开 `unhobble` 核心。
+单向依赖：私有规则仓库 → `vendor/unhobble`。
 
-1. 固定核心：
-   ```sh
-   git submodule add https://github.com/ayaoayaoayao/unhobble.git vendor/unhobble
-   ```
-2. 迁入配置：按需调整 `models.json`、`rule_lifecycle.json` 和 `host/profile.py` 里的适配器。
-3. 统一入口与推送钩子（同步零费用基线 + 后台全自动验证，可设 `UNHOBBLE_AUTO_BG=0` 关闭后台触发）：
-   ```sh
-   python3 -B host/run.py bootstrap
-   python3 -B host/run.py baseline --check
-   python3 -B host/run.py auto-check --dry-run
-   python3 -B host/run.py health
-   python3 -B host/run.py logs --limit 20
-   ln -sf ../../host/pre-push .git/hooks/pre-push
-   ```
+```sh
+git submodule add https://github.com/ayaoayaoayao/unhobble.git vendor/unhobble
+python3 -B host/run.py bootstrap && python3 -B host/run.py baseline --check
+ln -sf ../../host/pre-push .git/hooks/pre-push  # 同步基线 + 后台 auto-check（UNHOBBLE_AUTO_BG=0 关闭）
+python3 -B host/run.py health && python3 -B host/run.py logs --limit 20
+```
 '''
 
 

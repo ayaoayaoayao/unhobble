@@ -1,24 +1,7 @@
 #!/usr/bin/env python3
-"""Unified CLI for multi-agent failure recording, model-change retesting, and rule-evolution reporting.
+"""Unified CLI for failure tracking, model-change retesting, baseline checks, auto-check, and logs.
 
-Subcommands:
-  bootstrap   Seed example cases and prime harvest cursor
-  record      Record a failure from Claude Code, Codex, or Antigravity (flags or --stdin-json)
-  harvest     Incrementally extract valuable failures from native transcripts and feedback memories
-  retest      Run isolated multi-agent retests on selected or all relevant cases
-  ablate      Run isolated With-Rule vs Without-Rule comparisons to evaluate rule necessity
-  report      Generate the 6-question rule-evolution decision report (read-only on rules)
-  cycle       Unattended evolution tick: harvest + detect model changes + conditional retest + report
-  status      Print current failure counts, per-agent model baseline, and pause state
-  baseline    Run read-only baseline diagnostic (budget, TTL lifecycle, determinism, saturation)
-  hillclimb   Run isolated blind-eval hillclimbing and Pareto check (never modifies rules)
-  impact      Analyze diff impact on mapped rules without calling models
-  group-ablate Strip temporary crutches in memory while preserving permanent boundaries
-  auto-check  Run diff-aware full-auto verification (sync or detached background)
-  logs        View scrubbed system automation logs
-  health      Show automation health overview and anti-silent-failure status
-  pause       Pause unattended retesting (creates PAUSED marker in state dir)
-  resume      Resume unattended retesting (removes PAUSED marker)
+Subcommands and flags are defined in argparse below (`-h` for usage).
 """
 
 from __future__ import annotations
@@ -71,6 +54,17 @@ def _emit_system_log(
     run_id = system_log.make_run_id(prefix=component)
     duration_ms = max(0, int(round((time.monotonic() - started) * 1000))) if started is not None else None
     try:
+        if update_health:
+            system_log.record_health(
+                state_dir,
+                component=component,
+                status=status,
+                run_id=run_id,
+                calls_used=calls_used,
+                calls_saved=calls_saved,
+                reason=reason,
+                error=error,
+            )
         system_log.log_event(
             state_dir,
             event=event,
@@ -83,17 +77,6 @@ def _emit_system_log(
             reason=reason,
             details=details,
         )
-        if update_health:
-            system_log.record_health(
-                state_dir,
-                component=component,
-                status=status,
-                run_id=run_id,
-                calls_used=calls_used,
-                calls_saved=calls_saved,
-                reason=reason,
-                error=error,
-            )
     except OSError:
         pass
 
@@ -1303,7 +1286,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         except ValueError as exc:
             parser.error(str(exc))
-        print(json.dumps(impact, ensure_ascii=False, indent=2) if args.json else auto_pilot.format_impact_markdown(impact))
+        if args.json:
+            print(json.dumps({k: v for k, v in impact.items() if k != "rule_snapshots"}, ensure_ascii=False, indent=2))
+        else:
+            print(auto_pilot.format_impact_markdown(impact))
         return 0
 
     if args.cmd == "group-ablate":
