@@ -1,4 +1,4 @@
-# Unhobble
+# Unhobble · Agent 规则巡检
 
 哪些规则还在帮忙，哪些可以精简？用同一道题比较有规则和去掉一条规则的回答，最后由你决定。支持 Claude Code、Codex 和 Antigravity 三套规则，分别记分。
 
