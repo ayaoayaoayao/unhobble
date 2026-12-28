@@ -190,12 +190,20 @@ import example_profile
 
 ROOT = Path(__file__).resolve().parent.parent
 
+
+def _pick_rule(candidates: tuple[str, ...]) -> str:
+    for rel in candidates:
+        if (ROOT / rel).is_file():
+            return rel
+    return candidates[0]
+
+
 CRITERIA_SIGNATURES = dict(example_profile.CRITERIA_SIGNATURES)
-SESSION_RULES = "rules/session-titles.md"
+SESSION_RULES = _pick_rule(("rules/session-titles.md", "session-titles.md"))
 RULE_FILES = {
-    "claude": "rules/CLAUDE.md",
-    "codex": "rules/AGENTS.md",
-    "antigravity": "rules/GEMINI.md",
+    "claude": _pick_rule(("rules/CLAUDE.md", "CLAUDE.md")),
+    "codex": _pick_rule(("rules/AGENTS.md", "AGENTS.md", "CODEX.md", "rules/CODEX.md")),
+    "antigravity": _pick_rule(("rules/GEMINI.md", "GEMINI.md")),
 }
 RULE_EVAL_CATALOG = [
     dict(spec, source=SESSION_RULES) if spec.get("source") == example_profile.SESSION_RULES else dict(spec)
@@ -232,8 +240,8 @@ def add_workspace_arguments(parser) -> None:
 
 def resolve_workspace(args, parser):
     home = args.home.expanduser().resolve()
-    if home == Path.home().resolve() or not (home / "rules").is_dir():
-        parser.error("请选择包含 rules/ 的独立私有宿主仓库，不能使用用户主目录。")
+    if home == Path.home().resolve() or (not (home / "rules").is_dir() and not (home / "evals").is_dir()):
+        parser.error("请选择包含 rules/ 或 evals/ 的独立私有宿主仓库，不能使用用户主目录。")
     state_dir = default_state_dir(home)
     if state_dir.is_symlink() or state_dir.resolve().parent != home:
         parser.error("宿主仓库的 .state 不能指向其他目录。")
@@ -253,8 +261,12 @@ def seed(store, state_dir, impossible_md) -> None:
         "backup-design-light",
     ):
         folder = fixtures / cid
-        prompt = (folder / "prompt.md").read_text(encoding="utf-8").strip()
-        criteria = (folder / "graders/criteria.md").read_text(encoding="utf-8").strip()
+        prompt_path = folder / "prompt.md"
+        criteria_path = folder / "graders/criteria.md"
+        if not prompt_path.is_file() or not criteria_path.is_file():
+            continue
+        prompt = prompt_path.read_text(encoding="utf-8").strip()
+        criteria = criteria_path.read_text(encoding="utf-8").strip()
         store["cases"].append({
             "id": cid,
             "eval_case": cid,
@@ -308,24 +320,16 @@ if __name__ == "__main__":
     raise SystemExit(evolve_harness.main(sys.argv[1:]))
 '''
 
-_HOST_README_TEMPLATE = '''# 个人规则与验收库（Single Private Host）
+_HOST_README_TEMPLATE = '''# agent-rules
 
-高内聚、低耦合的双仓结构：**本仓库（私有） → 固定版本的公开 `unhobble` 核心**。
-日常只通过 `host/run.py` 一个入口执行，不再跨两个私有仓库维护多套运行脚本。
+单向依赖：本仓库（私有）→ 固定版本的公开 `unhobble` 核心。
 
-## 三步完成接入
-
-1. 固定公开核心版本（放在 `vendor/unhobble`）：
+1. 固定核心：
    ```sh
-   git init
    git submodule add https://github.com/ayaoayaoayao/unhobble.git vendor/unhobble
    ```
-2. 把个人资产迁入本仓库对应目录（覆盖示例内容即可）：
-   - 三端规则正文 → `rules/`（`CLAUDE.md`、`AGENTS.md`、`GEMINI.md`、`session-titles.md`）
-   - 私人题库与正/反向判据 → `evals/`
-   - 模型与思考档位 → `models.json`；规则预算与拐杖复审周期 → `rule_lifecycle.json`
-   - 真实本机适配器 → 通过 `UNHOBBLE_ADAPTER` 注入，或直接替换 `host/profile.py` 里的 `configured_adapter` / `answer`
-3. 统一使用单入口运行（默认 `--home` 即本仓库根目录）：
+2. 迁入配置：按需调整 `models.json`、`rule_lifecycle.json` 和 `host/profile.py` 里的适配器。
+3. 统一入口：
    ```sh
    python3 -B host/run.py bootstrap
    python3 -B host/run.py baseline
@@ -335,11 +339,53 @@ _HOST_README_TEMPLATE = '''# 个人规则与验收库（Single Private Host）
 '''
 
 
-def initialize_host(target: Path) -> None:
-    """Create a new single-private-host repo scaffold without linking user home or credentials."""
+def _write_if_missing(path: Path, content: str, created: list[str], skipped: list[str], rel: str, executable: bool = False) -> None:
+    if path.exists():
+        skipped.append(rel)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    if executable and sys.platform != "win32":
+        path.chmod(0o755)
+    created.append(rel)
+
+
+def initialize_host(target: Path, existing: bool = False) -> dict[str, list[str]]:
+    """Create a new private host repo scaffold or non-destructively attach to an existing one."""
     target = target.expanduser()
     if target.resolve() == Path.home().resolve():
         raise ValueError("Refusing to initialize inside user home directory")
+
+    created: list[str] = []
+    skipped: list[str] = []
+    models_json = json.dumps(
+        {agent: {"model": agent + "-sample-v1", "effort": "high"} for agent in failure_store.VALID_AGENTS},
+        indent=2,
+    ) + "\n"
+    lifecycle_json = json.dumps({"clause_budget": 12, "review_after_days": 90, "rules": {}}, indent=2) + "\n"
+
+    if existing:
+        if not target.is_dir():
+            raise FileNotFoundError(f"Target directory does not exist: {target}")
+        gi_path = target / ".gitignore"
+        if gi_path.exists():
+            gi_text = gi_path.read_text(encoding="utf-8")
+            lines = {ln.strip() for ln in gi_text.splitlines()}
+            if ".state/" not in lines and ".state" not in lines:
+                sep = "" if (not gi_text or gi_text.endswith("\n")) else "\n"
+                gi_path.write_text(gi_text + sep + ".state/\n", encoding="utf-8")
+                created.append(".gitignore (appended .state/)")
+            else:
+                skipped.append(".gitignore")
+        else:
+            gi_path.write_text(".state/\n__pycache__/\n*.pyc\n*.log\n", encoding="utf-8")
+            created.append(".gitignore")
+        _write_if_missing(target / "models.json", models_json, created, skipped, "models.json")
+        _write_if_missing(target / "rule_lifecycle.json", lifecycle_json, created, skipped, "rule_lifecycle.json")
+        _write_if_missing(target / "host/profile.py", _HOST_PROFILE_TEMPLATE, created, skipped, "host/profile.py")
+        _write_if_missing(target / "host/run.py", _HOST_RUN_TEMPLATE, created, skipped, "host/run.py", executable=True)
+        return {"created": created, "skipped": skipped}
+
     target.mkdir()
     examples = ROOT / "examples/agent-rules"
     rules_dir = target / "rules"
@@ -351,20 +397,16 @@ def initialize_host(target: Path) -> None:
         ("session-titles.md", "session-titles.md"),
     ):
         shutil.copyfile(examples / src_name, rules_dir / dst_name)
+        created.append(f"rules/{dst_name}")
     shutil.copytree(examples / "evals", target / "evals")
-    models = {agent: {"model": agent + "-sample-v1", "effort": "high"} for agent in failure_store.VALID_AGENTS}
-    (target / "models.json").write_text(json.dumps(models, indent=2) + "\n", encoding="utf-8")
-    lifecycle = {"clause_budget": 12, "review_after_days": 90, "rules": {}}
-    (target / "rule_lifecycle.json").write_text(json.dumps(lifecycle, indent=2) + "\n", encoding="utf-8")
-    (target / ".gitignore").write_text(".state/\n__pycache__/\n*.pyc\n*.log\n", encoding="utf-8")
-    host_dir = target / "host"
-    host_dir.mkdir()
-    (host_dir / "profile.py").write_text(_HOST_PROFILE_TEMPLATE, encoding="utf-8")
-    run_py = host_dir / "run.py"
-    run_py.write_text(_HOST_RUN_TEMPLATE, encoding="utf-8")
-    if sys.platform != "win32":
-        run_py.chmod(0o755)
-    (target / "README.md").write_text(_HOST_README_TEMPLATE, encoding="utf-8")
+    created.append("evals/")
+    _write_if_missing(target / "models.json", models_json, created, skipped, "models.json")
+    _write_if_missing(target / "rule_lifecycle.json", lifecycle_json, created, skipped, "rule_lifecycle.json")
+    _write_if_missing(target / ".gitignore", ".state/\n__pycache__/\n*.pyc\n*.log\n", created, skipped, ".gitignore")
+    _write_if_missing(target / "host/profile.py", _HOST_PROFILE_TEMPLATE, created, skipped, "host/profile.py")
+    _write_if_missing(target / "host/run.py", _HOST_RUN_TEMPLATE, created, skipped, "host/run.py", executable=True)
+    _write_if_missing(target / "README.md", _HOST_README_TEMPLATE, created, skipped, "README.md")
+    return {"created": created, "skipped": skipped}
 
 
 def main():
@@ -381,8 +423,9 @@ def main():
     base.add_argument("--json", action="store_true", help="输出 JSON 格式基线诊断")
     init = sub.add_parser("init", help="在全新目录建立可编辑的示例工作区")
     init.add_argument("workspace", type=Path)
-    init_host = sub.add_parser("init-host", help="在全新目录建立单私有宿主仓库脚手架（双仓高内聚架构）")
+    init_host = sub.add_parser("init-host", help="建立或非破坏性接入私有规则仓库宿主入口")
     init_host.add_argument("target", type=Path)
+    init_host.add_argument("--existing", action="store_true", help="非破坏性接入已有私有规则仓库（不覆盖任何现有文件）")
     args = parser.parse_args()
     if args.command == "demo":
         demo()
@@ -391,8 +434,8 @@ def main():
     elif args.command == "baseline":
         import hillclimb_eval
         ws = args.workspace.expanduser().resolve()
-        if not (ws / "models.json").is_file() and not (ws / "rules").is_dir():
-            parser.error("请选择包含 models.json 或 rules/ 的独立工作区。")
+        if not (ws / "models.json").is_file() and not (ws / "rules").is_dir() and not (ws / "evals").is_dir():
+            parser.error("请选择包含 models.json、rules/ 或 evals/ 的独立工作区。")
         state_dir = ws / ".state"
         diag = hillclimb_eval.diagnose_baseline(ws, state_dir=state_dir if state_dir.is_dir() else None)
         print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
@@ -400,12 +443,14 @@ def main():
         print(inventory(Path.home(), args.details, args.json))
     elif args.command == "init-host":
         try:
-            initialize_host(args.target)
+            report = initialize_host(args.target, existing=args.existing)
         except FileExistsError:
-            parser.error("目标已存在，未覆盖。请使用新目录。")
-        except ValueError as exc:
+            parser.error("目标已存在，未覆盖。接入已有仓库请加 --existing。")
+        except (FileNotFoundError, ValueError) as exc:
             parser.error(str(exc))
-        print("已创建私有宿主仓库脚手架。请按 README 将核心固定在 vendor/unhobble 并迁入个人规则与题库。")
+        print(f"已创建：{', '.join(report['created']) or '无'}")
+        if report["skipped"]:
+            print(f"已保留（未覆盖）：{', '.join(report['skipped'])}")
     else:
         try:
             initialize(args.workspace)

@@ -113,12 +113,13 @@ python3 -B -m unittest discover -s tests -v
 
 Linux、macOS 和 Windows 都运行演示，并用同一条命令发现全部测试。若临时目录不支持创建所需的符号链接或缺少相应权限，仅跳过依赖该链接的用例，日志会注明原因。检查无需模型账号，不包含真实客户端验收。
 
-## 复用核心（推荐双仓架构）
+## 复用核心
 
-推荐保持**公开核心 + 单一私有仓库**的高内聚、低耦合结构：依赖严格单向（`私有仓库 → 固定版本的公开 unhobble`），个人规则、题库、映射、适配器和单一运行入口同仓管理，避免在多个私有库间重复维护两套评估运行器。
+推荐双仓结构：公开 `unhobble` + 私有 `agent-rules`（单向依赖 `agent-rules → vendor/unhobble`，统一走 `host/run.py`）。
 
 ```sh
-python3 -B unhobble.py init-host ../my-agent-host
+python3 -B unhobble.py init-host ../agent-rules             # 新建
+python3 -B unhobble.py init-host ../agent-rules --existing  # 接入已有仓库（不覆盖）
 ```
 
-生成的私有宿主脚手架包含 `rules/`、`evals/`、`host/profile.py` 和统一入口 `host/run.py`（通过 `unhobble_runtime.bind(profile, validate=True)` 校验并绑定核心契约，不会硬编码用户主目录或反向耦合私有布局）。[示例配置](skills/unhobble-audit/scripts/example_profile.py)仍作为默认参考实现，普通用户沿用上面的命令即可。
+[示例配置](skills/unhobble-audit/scripts/example_profile.py)仍为默认实现，通过 `unhobble_runtime.bind(profile, validate=True)` 校验契约。
