@@ -320,6 +320,20 @@ if __name__ == "__main__":
     raise SystemExit(evolve_harness.main(sys.argv[1:]))
 '''
 
+_HOST_PRE_PUSH_TEMPLATE = '''#!/bin/sh
+set -eu
+SCRIPT="$0"
+while [ -L "$SCRIPT" ]; do
+  TARGET="$(readlink "$SCRIPT")"
+  case "$TARGET" in
+    /*) SCRIPT="$TARGET" ;;
+    *) SCRIPT="$(dirname -- "$SCRIPT")/$TARGET" ;;
+  esac
+done
+ROOT="$(CDPATH= cd -- "$(dirname -- "$SCRIPT")/.." && pwd)"
+exec python3 -B "$ROOT/host/run.py" baseline --check
+'''
+
 _HOST_README_TEMPLATE = '''# agent-rules
 
 单向依赖：本仓库（私有）→ 固定版本的公开 `unhobble` 核心。
@@ -329,12 +343,11 @@ _HOST_README_TEMPLATE = '''# agent-rules
    git submodule add https://github.com/ayaoayaoayao/unhobble.git vendor/unhobble
    ```
 2. 迁入配置：按需调整 `models.json`、`rule_lifecycle.json` 和 `host/profile.py` 里的适配器。
-3. 统一入口：
+3. 统一入口（可选启用推送前零费用检查）：
    ```sh
    python3 -B host/run.py bootstrap
-   python3 -B host/run.py baseline
-   python3 -B host/run.py status
-   python3 -B host/run.py hillclimb --agent codex --try-effort low --dry-run
+   python3 -B host/run.py baseline --check
+   ln -sf ../../host/pre-push .git/hooks/pre-push
    ```
 '''
 
@@ -384,6 +397,7 @@ def initialize_host(target: Path, existing: bool = False) -> dict[str, list[str]
         _write_if_missing(target / "rule_lifecycle.json", lifecycle_json, created, skipped, "rule_lifecycle.json")
         _write_if_missing(target / "host/profile.py", _HOST_PROFILE_TEMPLATE, created, skipped, "host/profile.py")
         _write_if_missing(target / "host/run.py", _HOST_RUN_TEMPLATE, created, skipped, "host/run.py", executable=True)
+        _write_if_missing(target / "host/pre-push", _HOST_PRE_PUSH_TEMPLATE, created, skipped, "host/pre-push", executable=True)
         return {"created": created, "skipped": skipped}
 
     target.mkdir()
@@ -405,6 +419,7 @@ def initialize_host(target: Path, existing: bool = False) -> dict[str, list[str]
     _write_if_missing(target / ".gitignore", ".state/\n__pycache__/\n*.pyc\n*.log\n", created, skipped, ".gitignore")
     _write_if_missing(target / "host/profile.py", _HOST_PROFILE_TEMPLATE, created, skipped, "host/profile.py")
     _write_if_missing(target / "host/run.py", _HOST_RUN_TEMPLATE, created, skipped, "host/run.py", executable=True)
+    _write_if_missing(target / "host/pre-push", _HOST_PRE_PUSH_TEMPLATE, created, skipped, "host/pre-push", executable=True)
     _write_if_missing(target / "README.md", _HOST_README_TEMPLATE, created, skipped, "README.md")
     return {"created": created, "skipped": skipped}
 
@@ -421,6 +436,7 @@ def main():
     base = sub.add_parser("baseline", help="只读诊断工作区基线、规则预算与判分确定性")
     base.add_argument("workspace", type=Path)
     base.add_argument("--json", action="store_true", help="输出 JSON 格式基线诊断")
+    base.add_argument("--check", action="store_true", help="发现关联缺口、判分波动或超预算时返回退出码 1")
     init = sub.add_parser("init", help="在全新目录建立可编辑的示例工作区")
     init.add_argument("workspace", type=Path)
     init_host = sub.add_parser("init-host", help="建立或非破坏性接入私有规则仓库宿主入口")
@@ -439,6 +455,12 @@ def main():
         state_dir = ws / ".state"
         diag = hillclimb_eval.diagnose_baseline(ws, state_dir=state_dir if state_dir.is_dir() else None)
         print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
+        if args.check and (
+            diag["coverage"]["association_gaps"]
+            or not diag["grader_determinism"]["ok"]
+            or diag["rule_budget"]["totals"]["over_budget_agents"]
+        ):
+            raise SystemExit(1)
     elif args.command == "scan":
         print(inventory(Path.home(), args.details, args.json))
     elif args.command == "init-host":

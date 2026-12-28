@@ -432,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Show current tracker status")
     p_base = sub.add_parser("baseline", help="Run read-only baseline diagnostic")
     p_base.add_argument("--json", action="store_true", help="Output JSON baseline summary")
+    p_base.add_argument("--check", action="store_true", help="Fail with exit code 1 on association gaps, grader nondeterminism, or over-budget rules (0 model calls)")
 
     p_hc = sub.add_parser("hillclimb", help="Run isolated blind-eval hillclimbing and Pareto check")
     p_hc.add_argument("--agent", choices=failure_store.VALID_AGENTS, default=None)
@@ -952,6 +953,12 @@ def main(argv: list[str] | None = None) -> int:
         import hillclimb_eval
         diag = hillclimb_eval.diagnose_baseline(home, state_dir=state_dir if state_dir.is_dir() else None)
         print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
+        if args.check and (
+            diag["coverage"]["association_gaps"]
+            or not diag["grader_determinism"]["ok"]
+            or diag["rule_budget"]["totals"]["over_budget_agents"]
+        ):
+            return 1
         return 0
 
     if args.cmd == "hillclimb":
