@@ -80,6 +80,29 @@ JSON
 - Anthropic，[Why is AI moving so fast?](https://youtu.be/a3H2yuIFMCg)：上次 AI 没做到的事，别默认新模型依然做不到，留好最小案例等升级后复测。
 - Claude，[Automating eval design and hillclimbing with Claude](https://claude.dev/blog/automating-eval-design-and-hillclimbing/)：原题与改条件对照分开记，先验证判分标准稳定性，并把调优集与留出验收集分离以防过拟合。
 
+## 基线诊断与降本爬山（离线可用）
+
+先看当前工作区的规则注意力预算、永久边界 vs 临时拐杖到期清单、判分器双跑确定性自检和饱和度建议（只读、零模型调用）：
+
+```sh
+python3 -B unhobble.py baseline ../unhobble-lab
+python3 -B unhobble.py hillclimb-demo
+```
+
+`hillclimb-demo` 完全使用虚构回答与虚构费用，离线验证「盲判后揭晓费用、留出集防过拟合拦截、缺完整费用不推断节省、执行异常早停省额度、同臂缓存复用与帕累托前沿」。
+
+接好真实 `UNHOBBLE_ADAPTER` 后，可一键尝试精简临时拐杖（保留永久边界）、下调思考档位与切换更便宜模型（先加 `--dry-run` 预览调用次数，原规则文件不会被自动改写）：
+
+```sh
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab hillclimb \
+  --agent codex --try-effort low --try-model codex-mini --dry-run
+```
+
+可选扩展配置（均向后兼容）：
+- `models.json` 支持字符串 `"codex-v2"` 或对象 `{"model": "codex-v2", "effort": "low"}`；
+- 工作区可选 `rule_lifecycle.json` 记录 `clause_budget`（默认 `12`）、`review_after_days`（默认 `90`）与各条拐杖的 `reviewed_at` / `layer_override`；
+- `UNHOBBLE_ADAPTER` 标准输出可附带非负数值 `cost_usd`（及 `input_tokens`、`output_tokens`、`cache_read_tokens`），缺失时不会推断节省。
+
 ## 离线验收
 
 ```sh

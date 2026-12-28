@@ -10,6 +10,8 @@ Subcommands:
   report      Generate the 6-question rule-evolution decision report (read-only on rules)
   cycle       Unattended evolution tick: harvest + detect model changes + conditional retest + report
   status      Print current failure counts, per-agent model baseline, and pause state
+  baseline    Run read-only baseline diagnostic (budget, TTL lifecycle, determinism, saturation)
+  hillclimb   Run isolated blind-eval hillclimbing and Pareto check (never modifies rules)
   pause       Pause unattended retesting (creates PAUSED marker in state dir)
   resume      Resume unattended retesting (removes PAUSED marker)
 """
@@ -428,6 +430,18 @@ def main(argv: list[str] | None = None) -> int:
     p_cyc.add_argument("--force-monthly", action="store_true", help="Force monthly supplement check")
 
     sub.add_parser("status", help="Show current tracker status")
+    p_base = sub.add_parser("baseline", help="Run read-only baseline diagnostic")
+    p_base.add_argument("--json", action="store_true", help="Output JSON baseline summary")
+
+    p_hc = sub.add_parser("hillclimb", help="Run isolated blind-eval hillclimbing and Pareto check")
+    p_hc.add_argument("--agent", choices=failure_store.VALID_AGENTS, default=None)
+    p_hc.add_argument("--plan", type=Path, default=None, help="Optional JSON hillclimb plan (auto-built when omitted)")
+    p_hc.add_argument("--try-effort", action="append", default=[], help="Candidate effort tier(s) for zero-config plan")
+    p_hc.add_argument("--try-model", action="append", default=[], help="Candidate model(s) for zero-config plan")
+    p_hc.add_argument("--goal", choices=("auto", "quality", "cost"), default="auto")
+    p_hc.add_argument("--repeats", type=int, default=2)
+    p_hc.add_argument("--dry-run", action="store_true", help="Preview split, candidates, and max calls without calling models")
+
     sub.add_parser("pause", help="Pause unattended cycle")
     sub.add_parser("resume", help="Resume unattended cycle")
 
@@ -436,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
 
     enabled = failure_store.enabled_agents(home)
     if args.cmd in ("retest", "ablate") and set(args.agent) - set(enabled):
+        parser.error("目标端已停用")
+    if args.cmd == "hillclimb" and args.agent and args.agent not in enabled:
         parser.error("目标端已停用")
     if args.cmd == "record" and not args.stdin_json and not args.agent:
         parser.error("记录需明确指定来源端")
@@ -932,13 +948,86 @@ def main(argv: list[str] | None = None) -> int:
         }, ensure_ascii=False, indent=2))
         return 1 if had_errors else 0
 
+    if args.cmd == "baseline":
+        import hillclimb_eval
+        diag = hillclimb_eval.diagnose_baseline(home, state_dir=state_dir if state_dir.is_dir() else None)
+        print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
+        return 0
+
+    if args.cmd == "hillclimb":
+        import hillclimb_eval
+        target_agent = args.agent or (enabled[0] if enabled else None)
+        if not target_agent:
+            parser.error("未找到启用端。")
+        if args.plan is not None:
+            plan = json.loads(args.plan.expanduser().resolve().read_text(encoding="utf-8"))
+        else:
+            plan = hillclimb_eval.build_default_plan(
+                home,
+                target_agent,
+                state_dir=state_dir if state_dir.is_dir() else None,
+                try_efforts=args.try_effort,
+                try_models=args.try_model,
+                repeats=args.repeats,
+            )
+        if args.dry_run:
+            split = hillclimb_eval.validate_split(
+                plan.get("train_cases") or [],
+                plan.get("holdout_cases") or [],
+                plan.get("contrast_cases") or [],
+            )
+            cands = plan.get("candidates") or []
+            n_cases = len(split["train_cases"]) + len(split["holdout_cases"]) + len(split["contrast_cases"])
+            eff_reps = int(args.repeats if args.plan is None else plan.get("repeats", args.repeats))
+            print(json.dumps({
+                "dry_run": True,
+                "agent": target_agent,
+                "goal": args.goal if args.goal != "auto" else plan.get("goal", "auto"),
+                "repeats": eff_reps,
+                "split": split,
+                "removed_crutches": plan.get("removed_crutches", []),
+                "candidates": [
+                    {"name": c.get("name"), "model": c.get("model"), "effort": c.get("effort"),
+                     "changed_surface": c.get("changed_surface")}
+                    for c in cands
+                ],
+                "max_planned_calls": (1 + len(cands)) * n_cases * eff_reps,
+                "calls_used": 0,
+            }, ensure_ascii=False, indent=2))
+            return 0
+        require_adapter()
+        result = hillclimb_eval.run_hillclimb(
+            home=home,
+            state_dir=state_dir,
+            agent=target_agent,
+            plan=plan,
+            goal=args.goal,
+            repeats=args.repeats,
+            persist=True,
+        )
+        print(json.dumps({
+            "ok": True,
+            "agent": target_agent,
+            "goal": result["goal"],
+            "calls_made": result["calls_made"],
+            "calls_reused": result["calls_reused"],
+            "calls_saved": result["calls_saved"],
+            "best_candidate": result["best_candidate"],
+            "pareto": result["pareto"],
+            "report_path": str(state_dir / "reports" / "latest-hillclimb.md"),
+            "rules_mutated": False,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
     if args.cmd == "status":
+        import rule_lifecycle
         store = failure_store.load_failures(state_dir)
         env_store = failure_store.load_env_issues(state_dir)
         mpath = state_dir / "model_state.json"
         mstate = json.loads(mpath.read_text(encoding="utf-8")) if mpath.exists() else {}
         cstate = _load_cycle_state(state_dir)
         rqueue = cstate.get("retest_queue") or {}
+        budget_totals = rule_lifecycle.inspect_rule_budget(home, state_dir=state_dir)["totals"]
         print(json.dumps({
             "paused": pause_flag.exists(),
             "state_dir": str(state_dir),
@@ -954,6 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
                 ag: (mstate.get("agents") or {}).get(ag, {}).get("effective_model")
                 for ag in enabled
             },
+            "rule_budget": budget_totals,
         }, ensure_ascii=False, indent=2))
         return 0
 

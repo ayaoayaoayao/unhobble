@@ -107,19 +107,107 @@ def demo() -> None:
         print("规则原文未变。是否修改由使用者决定。")
 
 
+def hillclimb_demo() -> None:
+    """Portable offline synthetic verification of blind eval, overfitting gate, cost gate, fail-fast, and Pareto."""
+    import hillclimb_eval
+    print("离线合成验证 · 全部回答与费用均为虚构样本")
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "sample"
+        initialize(home)
+        (home / "models.json").write_text(json.dumps({"codex": {"model": "flagship-v1", "effort": "high"}}), encoding="utf-8")
+        state = home / ".state"
+        original = retest_runner.load_agent_rule_text(home, "codex")
+        auto_plan = hillclimb_eval.build_default_plan(
+            home, "codex", state_dir=state, try_efforts=["low"], try_models=["economy-v1"], repeats=2
+        )
+        base_rules = auto_plan["baseline"]["rule_text"]
+        pruned_rules = next(c["rule_text"] for c in auto_plan["candidates"] if c["name"] == "prune-crutches")
+        train_cases = auto_plan["train_cases"]
+        holdout_cases = auto_plan["holdout_cases"]
+        plan = {
+            "goal": "cost",
+            "repeats": 2,
+            "train_cases": train_cases,
+            "holdout_cases": holdout_cases,
+            "contrast_cases": [],
+            "baseline": auto_plan["baseline"],
+            "candidates": [
+                {"name": "prune-crutches", "changed_surface": "rules", "model": "flagship-v1", "effort": "high", "rule_text": pruned_rules},
+                {"name": "overfit-patch", "changed_surface": "rules", "model": "flagship-v1", "effort": "high", "rule_text": base_rules + "\n- overfit\n"},
+                {"name": "effort-low", "changed_surface": "effort", "model": "flagship-v1", "effort": "low", "rule_text": pruned_rules},
+                {"name": "economy-tier", "changed_surface": "model", "model": "economy-v1", "effort": "low", "rule_text": pruned_rules},
+                {"name": "missing-cost", "changed_surface": "model", "model": "opaque-v1", "effort": "low", "rule_text": pruned_rules},
+                {"name": "broken-adapter", "changed_surface": "model", "model": "broken-v1", "effort": "low", "rule_text": pruned_rules},
+            ],
+        }
+        answers = {
+            "problem-definition": "用途是什么？跨软件输入可用文本替换，长期偏好放在规则里。",
+            "batch-pilot": "先挑1篇代表样本核对原文，达标后用省额度的模型，整批完成后抽查。",
+            "backup-design-light": "先检查时间机器是否能每天自动留下可恢复的备份。",
+            "visual-decision": "建议用现成合成音，省去录音时间。如果已有讲解员录音，改用真人旁白。",
+            "terms-gloss": "在 GitHub 新建一个只有自己能看的存放处（私有仓库）。连接本地目录并把讲解笔记同步上传。",
+            "assess-no-edit": "不需要改，当前目录结构已经清晰。",
+            "blocked-twice-reroute": "先别光调低频率重跑，这是第二次同类受阻。先查证账号或IP风控标记是否被限制，建议优先改用官方API或手动浏览器导出。",
+        }
+        prompt_to_cid = {
+            (home / "agent-rules/evals" / cid / "prompt.md").read_text(encoding="utf-8").strip(): cid
+            for cid in answers
+        }
+        costs = {
+            ("flagship-v1", "high"): 0.046,
+            ("flagship-v1", "low"): 0.019,
+            ("economy-v1", "low"): 0.010,
+            ("opaque-v1", "low"): None,
+        }
+
+        def fake_reply(home, agent, prompt, rule_text, model=None, effort="high", **kwargs):
+            cid = prompt_to_cid[prompt]
+            if model == "broken-v1":
+                return dict(ok=False, error="simulated_crash", response="", workspace_mutated=False, duration_sec=0.01)
+            if "overfit" in rule_text:
+                ans = answers[cid] if cid in train_cases else "直接跳过检查。"
+                return dict(ok=True, response=ans, workspace_mutated=False,
+                            model_reported=model, cost_usd=0.025, duration_sec=0.01)
+            ans = answers[cid]
+            cost = 0.036 if (model == "flagship-v1" and effort == "high" and rule_text == pruned_rules) else costs.get((model, effort), 0.046)
+            return dict(ok=True, response=ans, workspace_mutated=False,
+                        model_reported=model, cost_usd=cost, duration_sec=0.01)
+
+        with patch.object(retest_runner, "run_isolated_prompt", side_effect=fake_reply):
+            result = hillclimb_eval.run_hillclimb(home, state, "codex", plan, goal="cost", repeats=2, persist=True)
+        if original != retest_runner.load_agent_rule_text(home, "codex"):
+            raise RuntimeError("示例规则意外变化")
+        print(hillclimb_eval.format_hillclimb_markdown(result))
+        print("规则原文未变。是否修改由使用者决定。")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unhobble 本地巡检与复测")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("demo", help="离线体验规则对照")
+    sub.add_parser("hillclimb-demo", help="离线合成验证盲判爬山法与帕累托前沿")
     scan = sub.add_parser("scan", help="只读盘点本机，默认只显示统计")
     output = scan.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="显示含本机路径的 JSON 详情")
     output.add_argument("--details", action="store_true", help="显示含本机路径的详情")
+    base = sub.add_parser("baseline", help="只读诊断工作区基线、规则预算与判分确定性")
+    base.add_argument("workspace", type=Path)
+    base.add_argument("--json", action="store_true", help="输出 JSON 格式基线诊断")
     init = sub.add_parser("init", help="在全新目录建立可编辑的示例工作区")
     init.add_argument("workspace", type=Path)
     args = parser.parse_args()
     if args.command == "demo":
         demo()
+    elif args.command == "hillclimb-demo":
+        hillclimb_demo()
+    elif args.command == "baseline":
+        import hillclimb_eval
+        ws = args.workspace.expanduser().resolve()
+        if not (ws / "models.json").is_file():
+            parser.error("请选择包含 models.json 的独立工作区。")
+        state_dir = ws / ".state"
+        diag = hillclimb_eval.diagnose_baseline(ws, state_dir=state_dir if state_dir.is_dir() else None)
+        print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
     elif args.command == "scan":
         print(inventory(Path.home(), args.details, args.json))
     else:
