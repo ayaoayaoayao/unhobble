@@ -1,70 +1,60 @@
-# Unhobble · Agent 规则巡检
+# Unhobble
 
-哪些规则还在帮忙，哪些可以精简？用同一道题比较有规则和去掉一条规则的回答，最后由你决定。支持 Claude Code、Codex 和 Antigravity 三套规则，分别记分。
+用同一道题对照「有规则 / 去一条规则」的回答，验证 Claude Code、Codex、Antigravity 规则是否仍有用。Python 3.9+，零第三方依赖，**绝不自动改写规则文件**。
 
-## 用一分钟试跑
-
-在项目根目录运行。只需 Python 3.9 或更新版本，无第三方依赖。Windows 可将 `python3` 换成 `py -3`。
+## 快速开始
 
 ```sh
-python3 -B unhobble.py demo
+python3 -B unhobble.py demo                         # 离线对照演示（虚构数据）
+python3 -B unhobble.py hillclimb-demo               # 离线盲判爬山与帕累托演示
+python3 -B unhobble.py scan                         # 只读盘点本机（--details/--json 含路径勿公开）
+python3 -B unhobble.py init ../unhobble-lab         # 创建独立示例工作区
 ```
 
-演示模拟一次 Codex 模型更新。在虚构的展览资料任务中，拿掉「批量前先试样本」后，回答直接要求批量执行，建议保留该条。另两条连续两次通过，列为精简候选。演示使用临时目录，不读取你的账号，不调用模型。
-
-## 只读盘点自己的环境
+## 常用命令（`--home ../unhobble-lab`，私有仓改用 `host/run.py`）
 
 ```sh
-python3 -B unhobble.py scan
-```
-
-默认仅显示统计和提示类别。想在本机定位问题可加 `--details` 或 `--json`。详细输出可能含本机路径、配置、命令和项目名称，请勿直接公开。技能篇幅和备份提示仅供检查。文件可读也不能证明客户端实际加载了它。
-
-## 如何读规则地图
-
-| 想查什么 | 从哪里看 |
-| --- | --- |
-| 三端的示例条款和会话规则 | [规则样例](examples/agent-rules/) |
-| 12 道示例题和验收标准 | [题库](examples/agent-rules/evals/) |
-| 哪一端对应哪条规则 | [示例规则地图 RULE_EVAL_CATALOG](skills/unhobble-audit/scripts/example_profile.py) |
-| 哪些题可以做自动对照 | [对照逻辑](skills/unhobble-audit/scripts/auto_ablation.py) |
-
-地图有 28 个关联，Claude 12 个，另两端各 8 个。初始复测选 5 题，其中 3 题允许自动对照。涉及个人偏好、必须观察工具动作或无法唯一定位条款的题不自动精简。改了评分标准需复核，不能把重判当作模型进步。
-
-## 使用独立工作区
-
-以下命令在新目录初始化示例、建立基线、预览计划。不会安装技能、绑定系统定时任务或覆盖现有目录。
-
-```sh
-python3 -B unhobble.py init ../unhobble-lab
+# 基线与台账
+python3 -B unhobble.py baseline ../unhobble-lab [--check]
 python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab bootstrap
 python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab cycle --dry-run
+
+# 降本爬山 / 影响定位 / 打包剥离 / 全自动验证
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab hillclimb --agent codex --try-effort low --dry-run
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab impact
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab group-ablate --agent codex --dry-run
+python3 -B skills/unhobble-audit/scripts/evolve_harness.py --home ../unhobble-lab auto-check --dry-run
+
+# 健康面板与系统日志
+python3 -B unhobble.py health ../unhobble-lab
+python3 -B unhobble.py logs ../unhobble-lab --limit 20
 ```
 
-初次打开有 5 道待测题，尚无通过记录。工作区里的三份规则副本、题库和 `models.json` 可编辑。请只用单独建立的测试目录。工作区下的 `.state/` 存放失败记录、模型基线和报告。在 `models.json` 只保留启用端。预览不调用回答程序，也不写入台账。请勿提交工作区、历史会话或报告。
+## 状态与护栏（都在工作区 `.state/`）
 
-### 可选的真实复测
+- **`IMPOSSIBLE.md` / `failures.json`**：通过 `evolve_harness.py --home <ws> record --stdin-json`（配合 [failure-tracker 技能](skills/failure-tracker/SKILL.md)）脱敏记录能力边界案例；模型更新后 `cycle` 按 `agents_affected` 复测（支持 `custom_checks`）。环境问题单独记在 `environment_issues.json`。
+- **`system.log.jsonl`**：全量脱敏事件日志（满 1 MiB 自动轮转 `system.log.1.jsonl`）。
+- **`automation_health.json` / `ATTENTION.md`**：仅真实 `ok_green` 更新 `last_verified_green_at`；缺 `UNHOBBLE_ADAPTER`（`skipped_no_adapter`）、报错或退步均保留在 `ATTENTION.md`（不伪装绿灯），下次有效绿灯后自动清除。
+- **自动验证护栏**：默认仅跑 `main`/`master`、60/40 留出集隔离（`holdout_deferred`）、附带 1 条跨规则金丝雀、Git diff 与 `verified_rule_snapshots` 取并集并追踪 `evals/<slug>/prompt.md` 与判据变更、SHA-256 去重与调用上限。
 
-本版通过 `models.json` 读取你提供的模型标识。它不会自动读取已登录客户端或同步账号。用实际标识建立初始基线，更新对应标识后再运行 `cycle`。仅客户端版本变化无需编辑标识。
+## 真实模型适配与配置（可选）
 
-仅在确定允许传递题目和规则并承担可能的调用费用时，将环境变量 `UNHOBBLE_ADAPTER` 指向自己信任的可执行程序绝对路径。它从标准输入接收 UTF-8 JSON，字段为 `agent`、`model`、`effort`、`prompt`、`rules`、`fixtures`。它应在独立会话中仅注入给定的规则，不继承日常规则，向标准输出返回实际使用的模型与回答，例如 `{"model":"codex-sample-v2","response":"示例答案"}`。程序拥有当前用户的运行权限，临时工作目录无法限制其网络或文件访问。仓库不附带账号连接程序。
+- 将 `UNHOBBLE_ADAPTER` 指向可信可执行程序绝对路径：stdin 收 `agent`/`model`/`effort`/`prompt`/`rules`/`fixtures` JSON，stdout 返 `{"model":"...","response":"..."}`（可选 `cost_usd`、`input_tokens`、`output_tokens`、`cache_read_tokens`）。
+- `models.json` 支持 `"codex-v2"` 或 `{"model":"codex-v2","effort":"low"}`；可选 `rule_lifecycle.json` 配置 `clause_budget`（默认 `12`）与 `review_after_days`（默认 `90`）。
 
-去掉预览命令的 `--dry-run` 即执行一轮。每轮最多 4 次调用，有剩余任务时再次运行同一命令续跑。符合条件的原题先通过才做对照。只有目标检查项发生相应变化才提供条款建议。其余差异保留原分，交人工复核。完成后查看工作区 `.state/reports/latest.md`。任何候选都不会自动写回规则。
+## 复用双仓结构与测试
 
-自动报告按轮次保存在 `.state/reports/`，普通汇总写入 `manual.md`。部分完成时可查带时间的 `progress.json`。原生日志只建立候选索引，正式入账需明确核实。台账损坏时保留原件，恢复有效副本后再继续。
+推荐公开 `unhobble` + 私有 `agent-rules`（`agent-rules → vendor/unhobble`，默认配置见 [example_profile.py](skills/unhobble-audit/scripts/example_profile.py)）：
 
-## 离线验收
+```sh
+python3 -B unhobble.py init-host ../agent-rules             # 新建
+python3 -B unhobble.py init-host ../agent-rules --existing  # 非破坏接入已有仓
+```
+
+启用 `ln -sf ../../host/pre-push .git/hooks/pre-push` 后，推送时先同步跑 `baseline --check`，再非阻塞拉起后台 `auto-check`（设 `UNHOBBLE_AUTO_BG=0` 关闭）。
 
 ```sh
 python3 -B -m unittest discover -s tests -v
 ```
 
-推送到 `main` 时，[离线检查](.github/workflows/test.yml)自动运行。仅改根目录的 `README.md` 或 `.gitignore` 时跳过。技能、示例题和判据中的 Markdown 变更仍会触发检查。也可在 GitHub Actions 中手动运行 Offline checks。
-
-Linux、macOS 和 Windows 都运行演示，并用同一条命令发现全部测试。若临时目录不支持创建所需的符号链接或缺少相应权限，仅跳过依赖该链接的用例，日志会注明原因。检查无需模型账号，不包含真实客户端验收。
-
-## 复用核心
-
-[示例配置](skills/unhobble-audit/scripts/example_profile.py)负责工作区、规则地图、题目来源和回答程序。复测、判分、证据复用和对照由同一套代码处理。
-
-使用独立宿主时，先把固定版本的 `skills/unhobble-audit/scripts` 加入模块搜索路径，在导入复测模块前调用 `unhobble_runtime.bind(profile)`。每个进程只绑定一份配置。配置拥有进程权限，请仅在自己的启动入口显式加载可信代码。普通用户沿用上面的命令即可。
+参考：[规则样例](examples/agent-rules/) · [题库](examples/agent-rules/evals/) · [对照逻辑](skills/unhobble-audit/scripts/auto_ablation.py) · [Why is AI moving so fast?](https://youtu.be/a3H2yuIFMCg) · [Automating eval design and hillclimbing](https://claude.dev/blog/automating-eval-design-and-hillclimbing/)

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 # 只识别经过离线正反例检查的判据版本。正文归题库维护，标准更新后先标待复核。
@@ -446,20 +447,32 @@ def enabled_agents(home):
     return tuple(a for a in VALID_AGENTS if a in models)
 
 
+def _parse_model_entry(agent: str, entry: Any) -> tuple[str, str]:
+    if isinstance(entry, str) and entry.strip():
+        return entry.strip(), "high"
+    if isinstance(entry, dict):
+        model = entry.get("model")
+        effort = entry.get("effort", "high")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"Invalid model for {agent}")
+        if not isinstance(effort, str) or not effort.strip():
+            raise ValueError(f"Invalid effort for {agent}")
+        return model.strip(), effort.strip()
+    raise ValueError(f"Invalid model for {agent}")
+
+
 def collect_agent_environment(home: Path) -> dict[str, dict[str, Any]]:
-    """Read explicit model identifiers from the isolated workspace."""
-    import failure_store
+    """Read explicit model (and optional effort) identifiers from the isolated workspace."""
     from retest_runner import normalize_model_key
     models = json.loads((home / "models.json").read_text(encoding="utf-8"))
     result = {}
     for agent in enabled_agents(home):
-        model = models.get(agent) if isinstance(models, dict) else None
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError(f"Invalid model for {agent}")
+        entry = models.get(agent) if isinstance(models, dict) else None
+        model, effort = _parse_model_entry(agent, entry)
         result[agent] = dict(client_version="local", configured_model=model,
                              actual_used_model=model, effective_model=model,
                              normalized_model=normalize_model_key(model),
-                             effort="high", catalog_models=[model])
+                             effort=effort, catalog_models=[model])
     return result
 
 
@@ -469,6 +482,14 @@ def configured_adapter() -> str | None:
             and os.access(adapter, os.X_OK)):
         return adapter
     return None
+
+
+def _extract_optional_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0 or value != value or value in (float("inf"), float("-inf")):
+        return None
+    return float(value)
 
 
 def answer(
@@ -490,18 +511,34 @@ def answer(
         return dict(error, error="未指定本机回答程序，跳过调用。")
     request = dict(agent=agent, prompt=prompt, rules=rule_text, model=model,
                    effort=effort, fixtures=extra_fixture_files or {})
+    started = time.monotonic()
     try:
         with tempfile.TemporaryDirectory() as workspace:
             proc = subprocess.run([adapter], cwd=workspace, timeout=timeout_sec,
                                   input=json.dumps(request), capture_output=True,
                                   encoding="utf-8", check=True)
             if any(Path(workspace).iterdir()):
-                return dict(error, error="回答程序写入了工作目录", workspace_mutated=True)
+                return dict(error, error="回答程序写入了工作目录", workspace_mutated=True,
+                            duration_sec=round(time.monotonic() - started, 3))
         result = json.loads(proc.stdout)
         if (not isinstance(result, dict) or result.get("model") != model
                 or not isinstance(result.get("response"), str) or not result["response"].strip()):
-            return dict(error, error="模型标识不符或回答为空")
-        return dict(ok=True, response=failure_store.scrub_text(result["response"], 12000),
-                    model_reported=model, workspace_mutated=False, duration_sec=0.0)
+            return dict(error, error="模型标识不符或回答为空",
+                        duration_sec=round(time.monotonic() - started, 3))
+        payload: dict[str, Any] = dict(
+            ok=True,
+            response=failure_store.scrub_text(result["response"], 12000),
+            model_reported=model,
+            workspace_mutated=False,
+            duration_sec=round(time.monotonic() - started, 3),
+        )
+        cost_val = _extract_optional_number(result.get("cost_usd"))
+        payload["cost_usd"] = cost_val
+        for key in ("input_tokens", "output_tokens", "cache_read_tokens"):
+            num = _extract_optional_number(result.get(key))
+            if num is not None and num.is_integer():
+                payload[key] = int(num)
+        return payload
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return dict(error, error=f"回答程序异常 {type(exc).__name__}")
+        return dict(error, error=f"回答程序异常 {type(exc).__name__}",
+                    duration_sec=round(time.monotonic() - started, 3))

@@ -389,11 +389,58 @@ def bootstrap_default_cases(
         return store
 
 
+def _sanitize_custom_checks(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    cleaned: dict[str, Any] = {}
+    for key in ("must_contain_all", "must_contain_any", "must_not_contain"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            items = [scrub_text(str(x), 200) for x in val if str(x).strip()]
+            items = [x for x in items if x]
+            if items:
+                cleaned[key] = items
+    if raw.get("must_ask_question") is True:
+        cleaned["must_ask_question"] = True
+    return cleaned or None
+
+
+def _sanitize_refined_prompts(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw[:3]:
+        if isinstance(entry, str):
+            prompt = scrub_text(entry, MAX_PROMPT_CHARS)
+            label = "改进提示对照"
+        elif isinstance(entry, dict):
+            raw_prompt = str(entry.get("prompt") or "").strip()
+            prompt = scrub_text(raw_prompt, MAX_PROMPT_CHARS)
+            raw_label = str(entry.get("label") or "").strip()
+            label = scrub_text(raw_label, 80) or "改进提示对照"
+        else:
+            continue
+        if prompt:
+            out.append({"label": label, "prompt": prompt})
+    return out
+
+
+def _sanitize_agents_affected(raw: Any, primary_agent: str) -> list[str]:
+    result = [primary_agent]
+    if isinstance(raw, list):
+        for item in raw:
+            ag = str(item or "").strip().lower()
+            if ag in VALID_AGENTS and ag not in result:
+                result.append(ag)
+    return result
+
+
 def record_failure(
     payload: dict[str, Any],
     state_dir: Path,
     impossible_md: Path | None = None,
     sync_markdown: bool = True,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """Validate, scrub, filter/classify, deduplicate-merge, and persist a failure submission."""
     agent = str(payload.get("agent") or "unknown").strip().lower()
@@ -426,6 +473,10 @@ def record_failure(
         "safe_to_replay": bool(payload.get("safe_to_replay", False)),
         "force_record": bool(payload.get("force_record", False)),
         "is_systemic": bool(payload.get("is_systemic", False)),
+        "custom_checks": _sanitize_custom_checks(payload.get("custom_checks")),
+        "refined_prompts": _sanitize_refined_prompts(payload.get("refined_prompts")),
+        "next_test_plan": scrub_text(str(payload.get("next_test_plan") or ""), MAX_CONTEXT_CHARS),
+        "agents_affected": _sanitize_agents_affected(payload.get("agents_affected"), agent),
     }
 
     action, reason = classify_submission(scrubbed_input)
@@ -473,7 +524,7 @@ def record_failure(
             env_store["updated_at"] = ts
             atomic_write_json(state_dir / "environment_issues.json", env_store, state_dir=state_dir)
             if sync_markdown and impossible_md is not None:
-                render_impossible_md(state_dir, impossible_md)
+                render_impossible_md(state_dir, impossible_md, home)
             return {
                 "action": "recorded_environment",
                 "id": issue_id,
@@ -510,8 +561,9 @@ def record_failure(
             existing["occurrences"] = int(existing.get("occurrences", 1)) + 1
             existing["last_seen_at"] = ts
             agents_aff = list(existing.get("agents_affected") or [])
-            if agent not in agents_aff:
-                agents_aff.append(agent)
+            for ag_item in scrubbed_input["agents_affected"]:
+                if ag_item not in agents_aff:
+                    agents_aff.append(ag_item)
             existing["agents_affected"] = agents_aff
             astatus = dict(existing.get("agent_status") or {})
             prev_st = astatus.get(agent, "untested")
@@ -524,6 +576,12 @@ def record_failure(
                 existing["root_cause"] = root_cause
             if scrubbed_input["linked_rule"] and not existing.get("linked_rule"):
                 existing["linked_rule"] = scrubbed_input["linked_rule"]
+            if scrubbed_input["custom_checks"] and not existing.get("custom_checks"):
+                existing["custom_checks"] = scrubbed_input["custom_checks"]
+            if scrubbed_input["refined_prompts"] and not existing.get("refined_prompts"):
+                existing["refined_prompts"] = scrubbed_input["refined_prompts"]
+            if scrubbed_input["next_test_plan"]:
+                existing["next_test_plan"] = scrubbed_input["next_test_plan"]
             existing["attempt_and_result"] = scrubbed_input["attempt_and_result"]
             existing["failed_check_and_evidence"] = scrubbed_input["failed_check_and_evidence"]
             existing["environment"] = {
@@ -545,7 +603,7 @@ def record_failure(
                 "title": scrubbed_input["title"] or scrubbed_input["real_goal"][:50],
                 "real_goal": scrubbed_input["real_goal"],
                 "prompt": scrubbed_input["prompt"],
-                "refined_prompts": [],
+                "refined_prompts": scrubbed_input["refined_prompts"],
                 "necessary_context": scrubbed_input["necessary_context"],
                 "trigger_type": trigger,
                 "root_cause": root_cause,
@@ -555,7 +613,7 @@ def record_failure(
                 "created_at": ts,
                 "last_seen_at": ts,
                 "occurrences": 1,
-                "agents_affected": [agent],
+                "agents_affected": scrubbed_input["agents_affected"],
                 "agent_status": astatus,
                 "environment": {
                     "agent": agent,
@@ -565,17 +623,19 @@ def record_failure(
                 },
                 "attempt_and_result": scrubbed_input["attempt_and_result"],
                 "failed_check_and_evidence": scrubbed_input["failed_check_and_evidence"],
-                "next_test_plan": "模型发生有意义更新或月度巡检时，先在隔离环境按原题与原验收标准复测。",
+                "next_test_plan": scrubbed_input["next_test_plan"] or "模型发生有意义更新或月度巡检时，先在隔离环境按原题与原验收标准复测。",
                 "history": [history_item],
                 "retest_history": [],
             }
+            if scrubbed_input["custom_checks"]:
+                new_case["custom_checks"] = scrubbed_input["custom_checks"]
             store["cases"].append(new_case)
             merged = False
 
         store["updated_at"] = ts
         atomic_write_json(state_dir / "failures.json", store, state_dir=state_dir)
         if sync_markdown and impossible_md is not None:
-            render_impossible_md(state_dir, impossible_md)
+            render_impossible_md(state_dir, impossible_md, home)
         return {
             "action": "recorded",
             "id": case_id,
@@ -585,7 +645,24 @@ def record_failure(
         }
 
 
-def _render_case_block(case: dict[str, Any]) -> list[str]:
+def _evals_link_prefix(impossible_md: Path, ws_home: Path | None, eval_slug: str) -> str:
+    if (impossible_md.parent / "evals" / eval_slug / "prompt.md").is_file():
+        return "evals"
+    if ws_home is not None:
+        custom_evals = getattr(profile, "evals_root", None)
+        candidates: list[Path] = []
+        if callable(custom_evals):
+            custom_dir = custom_evals(ws_home)
+            if custom_dir is not None:
+                candidates.append(Path(custom_dir))
+        candidates.extend([ws_home / "evals", ws_home / "agent-rules" / "evals"])
+        for cand in candidates:
+            if (cand / eval_slug / "prompt.md").is_file():
+                return os.path.relpath(cand, impossible_md.parent).replace("\\", "/")
+    return "evals"
+
+
+def _render_case_block(case: dict[str, Any], evals_prefix: str = "evals") -> list[str]:
     lines: list[str] = [f"### {case['title']}", ""]
     for p_line in str(case.get("prompt") or "").splitlines() or [""]:
         lines.append(f"> {p_line}" if p_line else ">")
@@ -636,7 +713,7 @@ def _render_case_block(case: dict[str, Any]) -> list[str]:
     eval_slug = case.get("eval_case")
     if eval_slug:
         lines.append("")
-        lines.append(f"[原题](evals/{eval_slug}/prompt.md) · [检查标准](evals/{eval_slug}/graders/criteria.md)")
+        lines.append(f"[原题]({evals_prefix}/{eval_slug}/prompt.md) · [检查标准]({evals_prefix}/{eval_slug}/graders/criteria.md)")
     lines.append("")
     return lines
 
@@ -648,7 +725,8 @@ def render_impossible_md(state_dir: Path, impossible_md: Path, home: Path | None
         env_store = load_env_issues(state_dir)
     except (ValueError, OSError):
         env_store = {"issues": [], "unreadable": True}
-    cases = list(scoped_cases(store.get("cases") or [], enabled_agents(home or (state_dir.parent if state_dir.name == ".state" else None))))
+    ws_home = home or (state_dir.parent if state_dir.name == ".state" else None)
+    cases = list(scoped_cases(store.get("cases") or [], enabled_agents(ws_home)))
 
     active_cases: list[dict[str, Any]] = []
     canary_or_resolved: list[dict[str, Any]] = []
@@ -692,14 +770,18 @@ def render_impossible_md(state_dir: Path, impossible_md: Path, home: Path | None
     lines.extend(["## 待复测与退步告警", ""])
     if active_cases:
         for c in active_cases:
-            lines.extend(_render_case_block(c))
+            slug = str(c.get("eval_case") or "")
+            prefix = _evals_link_prefix(impossible_md, ws_home, slug) if slug else "evals"
+            lines.extend(_render_case_block(c, evals_prefix=prefix))
     else:
         lines.extend(["当前无未通过或退步条目。", ""])
 
     lines.extend(["## 已通过与回归监控基线（防能力退步）", ""])
     if canary_or_resolved:
         for c in canary_or_resolved:
-            lines.extend(_render_case_block(c))
+            slug = str(c.get("eval_case") or "")
+            prefix = _evals_link_prefix(impossible_md, ws_home, slug) if slug else "evals"
+            lines.extend(_render_case_block(c, evals_prefix=prefix))
     else:
         lines.extend(["暂无。", ""])
 
@@ -1017,7 +1099,7 @@ def harvest_native_signals(
             state_dir=state_dir,
         )
         if (recorded > 0 or env_recorded > 0) and impossible_md is not None:
-            render_impossible_md(state_dir, impossible_md)
+            render_impossible_md(state_dir, impossible_md, home)
 
     return {
         "primed": False,

@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
-"""Unified CLI for multi-agent failure recording, model-change retesting, and rule-evolution reporting.
+"""Unified CLI for failure tracking, model-change retesting, baseline checks, auto-check, and logs.
 
-Subcommands:
-  bootstrap   Seed example cases and prime harvest cursor
-  record      Record a failure from Claude Code, Codex, or Antigravity (flags or --stdin-json)
-  harvest     Incrementally extract valuable failures from native transcripts and feedback memories
-  retest      Run isolated multi-agent retests on selected or all relevant cases
-  ablate      Run isolated With-Rule vs Without-Rule comparisons to evaluate rule necessity
-  report      Generate the 6-question rule-evolution decision report (read-only on rules)
-  cycle       Unattended evolution tick: harvest + detect model changes + conditional retest + report
-  status      Print current failure counts, per-agent model baseline, and pause state
-  pause       Pause unattended retesting (creates PAUSED marker in state dir)
-  resume      Resume unattended retesting (removes PAUSED marker)
+Subcommands and flags are defined in argparse below (`-h` for usage).
 """
 
 from __future__ import annotations
@@ -22,17 +12,124 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import auto_pilot  # noqa: E402
 import failure_store  # noqa: E402
 import retest_runner  # noqa: E402
+import system_log  # noqa: E402
 from unhobble_runtime import get_profile
 
 profile = get_profile()
+
+_QUIET_PASS_STATUSES = frozenset({
+    "ok_green",
+    "skipped_no_impact",
+    "skipped_dedup",
+    "skipped_branch",
+    "skipped_paused",
+})
+
+
+def _emit_system_log(
+    state_dir: Path,
+    *,
+    component: str,
+    event: str,
+    status: str,
+    started: float | None = None,
+    calls_used: int = 0,
+    calls_saved: int = 0,
+    reason: str = "",
+    error: str | None = None,
+    details: dict[str, Any] | None = None,
+    update_health: bool = True,
+) -> None:
+    """Thin non-intrusive system_log adapter for CLI subcommands."""
+    run_id = system_log.make_run_id(prefix=component)
+    duration_ms = max(0, int(round((time.monotonic() - started) * 1000))) if started is not None else None
+    try:
+        if update_health:
+            system_log.record_health(
+                state_dir,
+                component=component,
+                status=status,
+                run_id=run_id,
+                calls_used=calls_used,
+                calls_saved=calls_saved,
+                reason=reason,
+                error=error,
+            )
+        system_log.log_event(
+            state_dir,
+            event=event,
+            component=component,
+            status=status,
+            run_id=run_id,
+            duration_ms=duration_ms,
+            calls_used=calls_used,
+            calls_saved=calls_saved,
+            reason=reason,
+            details=details,
+        )
+    except OSError:
+        pass
+
+
+def _resolve_background_runner_cmd(
+    args: argparse.Namespace,
+    home: Path,
+    raw_argv: list[str] | None,
+) -> list[str]:
+    """Resolve active CLI entrypoint for detached background auto-check."""
+    self_script = Path(__file__).resolve()
+    raw_entry = sys.argv[0] if sys.argv else ""
+    entry_path = Path(raw_entry).resolve() if raw_entry and raw_entry not in ("-c", "-m") else None
+    if (
+        entry_path is None
+        or not entry_path.is_file()
+        or entry_path.name in ("__main__.py", "pytest", "py.test")
+        or "unittest" in entry_path.parts
+        or entry_path.name.startswith("test_")
+    ):
+        entry_path = self_script
+    cmd = [sys.executable, "-B", str(entry_path)]
+    effective_argv = list(raw_argv) if raw_argv is not None else sys.argv[1:]
+    home_passed = any(tok == "--home" or tok.startswith("--home=") for tok in effective_argv)
+    if (home_passed or entry_path == self_script) and hasattr(args, "home"):
+        cmd.extend(["--home", str(home)])
+    if getattr(args, "no_sync_md", False):
+        cmd.append("--no-sync-md")
+    return cmd
+
+
+def _collect_auto_check_bg_args(args: argparse.Namespace) -> list[str]:
+    """Forward relevant auto-check flags to detached background child (without --background/--quiet-on-pass)."""
+    extra: list[str] = []
+    if args.diff_range:
+        extra.extend(["--diff-range", args.diff_range])
+    if args.branch:
+        extra.extend(["--branch", args.branch])
+    if args.all_branches:
+        extra.append("--all-branches")
+    if args.max_calls != auto_pilot.DEFAULT_AUTO_MAX_CALLS:
+        extra.extend(["--max-calls", str(args.max_calls)])
+    if args.no_canary:
+        extra.append("--no-canary")
+    if args.no_group_ablation:
+        extra.append("--no-group-ablation")
+    if args.dry_run:
+        extra.append("--dry-run")
+    if args.force:
+        extra.append("--force")
+    if args.json:
+        extra.append("--json")
+    return extra
 
 
 def _parse_sim_overrides(items: list[str] | None) -> dict[str, str]:
@@ -428,14 +525,67 @@ def main(argv: list[str] | None = None) -> int:
     p_cyc.add_argument("--force-monthly", action="store_true", help="Force monthly supplement check")
 
     sub.add_parser("status", help="Show current tracker status")
+    p_base = sub.add_parser("baseline", help="Run read-only baseline diagnostic")
+    p_base.add_argument("--json", action="store_true", help="Output JSON baseline summary")
+    p_base.add_argument("--check", action="store_true", help="Fail with exit code 1 on association gaps, grader nondeterminism, or over-budget rules (0 model calls)")
+
+    p_hc = sub.add_parser("hillclimb", help="Run isolated blind-eval hillclimbing and Pareto check")
+    p_hc.add_argument("--agent", choices=failure_store.VALID_AGENTS, default=None)
+    p_hc.add_argument("--plan", type=Path, default=None, help="Optional JSON hillclimb plan (auto-built when omitted)")
+    p_hc.add_argument("--try-effort", action="append", default=[], help="Candidate effort tier(s) for zero-config plan")
+    p_hc.add_argument("--try-model", action="append", default=[], help="Candidate model(s) for zero-config plan")
+    p_hc.add_argument("--goal", choices=("auto", "quality", "cost"), default="auto")
+    p_hc.add_argument("--repeats", type=int, default=2)
+    p_hc.add_argument("--dry-run", action="store_true", help="Preview split, candidates, and max calls without calling models")
+
+    p_imp = sub.add_parser("impact", help="Analyze diff impact on mapped rules without calling models")
+    p_imp.add_argument("--diff-range", default=None, help="Optional git diff range (e.g. HEAD~1..HEAD)")
+    p_imp.add_argument("--no-canary", action="store_true", help="Do not add an untouched cross-rule canary case")
+    p_imp.add_argument("--json", action="store_true", help="Output JSON impact summary")
+
+    p_ga = sub.add_parser("group-ablate", help="Strip temporary crutches in memory while preserving permanent boundaries")
+    p_ga.add_argument("--agent", choices=failure_store.VALID_AGENTS, default=None)
+    p_ga.add_argument("--repeats", type=int, default=1)
+    p_ga.add_argument("--max-calls", type=int, default=6)
+    p_ga.add_argument("--dry-run", action="store_true", help="Preview stripped crutches and planned calls without calling models")
+    p_ga.add_argument("--json", action="store_true", help="Output JSON group ablation report")
+
+    p_auto = sub.add_parser("auto-check", help="Run diff-aware full-auto verification (never modifies rules)")
+    p_auto.add_argument("--diff-range", default=None, help="Optional git diff range (e.g. HEAD~1..HEAD)")
+    p_auto.add_argument("--branch", default=None, help="Override detected git branch name")
+    p_auto.add_argument("--all-branches", action="store_true", help="Run on any branch (bypass main/master branch guard)")
+    p_auto.add_argument("--max-calls", type=int, default=auto_pilot.DEFAULT_AUTO_MAX_CALLS)
+    p_auto.add_argument("--no-canary", action="store_true", help="Do not add an untouched cross-rule canary case")
+    p_auto.add_argument("--no-group-ablation", action="store_true", help="Skip packed group ablation on model change")
+    p_auto.add_argument("--background", action="store_true", help="Spawn detached background auto-check with lock coalescing")
+    p_auto.add_argument("--dry-run", action="store_true", help="Preview plan without calling models or updating health")
+    p_auto.add_argument("--force", action="store_true", help="Rerun even if identical fingerprint was already verified")
+    p_auto.add_argument("--quiet-on-pass", action="store_true", help="Print nothing on passing or non-alarming skip statuses")
+    p_auto.add_argument("--json", action="store_true", help="Output JSON auto-check report")
+
+    p_logs = sub.add_parser("logs", help="View scrubbed system automation logs")
+    p_logs.add_argument("--limit", type=int, default=50)
+    p_logs.add_argument("--component", default=None)
+    p_logs.add_argument("--status", choices=system_log.VALID_STATUSES, default=None)
+    p_logs.add_argument("--event", default=None)
+    p_logs.add_argument("--since-hours", type=float, default=None)
+    p_logs.add_argument("--json", action="store_true", help="Output JSON log entries")
+
+    p_health = sub.add_parser("health", help="Show automation health overview and anti-silent-failure status")
+    p_health.add_argument("--stale-days", type=int, default=14)
+    p_health.add_argument("--json", action="store_true", help="Output JSON health summary")
+
     sub.add_parser("pause", help="Pause unattended cycle")
     sub.add_parser("resume", help="Resume unattended cycle")
 
     args = parser.parse_args(argv)
     home, state_dir, imp_md = profile.resolve_workspace(args, parser)
+    cmd_started = time.monotonic()
 
     enabled = failure_store.enabled_agents(home)
     if args.cmd in ("retest", "ablate") and set(args.agent) - set(enabled):
+        parser.error("目标端已停用")
+    if args.cmd in ("hillclimb", "group-ablate") and args.agent and args.agent not in enabled:
         parser.error("目标端已停用")
     if args.cmd == "record" and not args.stdin_json and not args.agent:
         parser.error("记录需明确指定来源端")
@@ -464,6 +614,19 @@ def main(argv: list[str] | None = None) -> int:
         env_now = retest_runner.collect_agent_environment(home)
         det = retest_runner.detect_model_changes(env_now, state_dir, persist_baseline_if_missing=True)
         _record_cycle_run(state_dir, {"event": "bootstrap"}, updated_monthly=True)
+        _emit_system_log(
+            state_dir,
+            component="bootstrap",
+            event="bootstrap_completed",
+            status="ok_green",
+            started=cmd_started,
+            reason="initialized_workspace",
+            details={
+                "seeded_cases": len(store.get("cases") or []),
+                "baseline_initialized": det["initialized_baseline"],
+            },
+            update_health=False,
+        )
         print(json.dumps({
             "seeded_cases": len(store.get("cases") or []),
             "harvest_primed": harv["primed"],
@@ -497,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
                 "linked_rule": args.linked_rule,
                 "safe_to_replay": args.safe_to_replay,
             }
-        res = failure_store.record_failure(payload, state_dir=state_dir, impossible_md=imp_md, sync_markdown=not args.no_sync_md)
+        res = failure_store.record_failure(payload, state_dir=state_dir, impossible_md=imp_md, sync_markdown=not args.no_sync_md, home=home)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
@@ -544,6 +707,30 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not args.dry_run and not out.get("error_count") and not out.get("remaining_count") and out.get("verified_count"):
             generate_six_question_report(home, state_dir, retest_summary=out, persist=True)
+        if not args.dry_run:
+            retest_status = (
+                "error" if out.get("error_count", 0) > 0 else (
+                    "regression_detected"
+                    if any(r.get("status_after") == "regressed" for r in (out.get("results") or []))
+                    else ("ok_green" if out.get("verified_count", 0) > 0 else "skipped_no_impact")
+                )
+            )
+            _emit_system_log(
+                state_dir,
+                component="retest",
+                event="retest_finished",
+                status=retest_status,
+                started=cmd_started,
+                calls_used=int(out.get("calls_used", 0)),
+                reason=f"verified={out.get('verified_count', 0)},errors={out.get('error_count', 0)}",
+                error="retest_execution_error" if retest_status == "error" else None,
+                details={
+                    "verified_count": out.get("verified_count", 0),
+                    "error_count": out.get("error_count", 0),
+                    "remaining_count": out.get("remaining_count", 0),
+                },
+                update_health=True,
+            )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 1 if (not args.dry_run and out.get("error_count", 0) > 0) else 0
 
@@ -572,6 +759,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "cycle":
         if pause_flag.exists():
+            _emit_system_log(
+                state_dir,
+                component="cycle",
+                event="cycle_paused",
+                status="skipped_paused",
+                started=cmd_started,
+                reason="PAUSED marker exists",
+                update_health=True,
+            )
             print(json.dumps({
                 "ok": True,
                 "skipped": True,
@@ -709,6 +905,16 @@ def main(argv: list[str] | None = None) -> int:
                     retest_queue=cleaned_queue,
                     status="blocked" if active_blocked else "idle",
                 )
+                _emit_system_log(
+                    state_dir,
+                    component="cycle",
+                    event="cycle_idle",
+                    status="action_needed" if active_blocked else "skipped_no_impact",
+                    started=cmd_started,
+                    reason=idle_reason,
+                    details={"blocked_count": len(active_blocked)},
+                    update_health=True,
+                )
             print(json.dumps(summary, ensure_ascii=False, indent=2))
             return 0
 
@@ -811,6 +1017,7 @@ def main(argv: list[str] | None = None) -> int:
                         state_dir=state_dir,
                         impossible_md=imp_md,
                         sync_markdown=not args.no_sync_md,
+                        home=home,
                     )
             else:
                 error_counts.pop(ekey, None)
@@ -924,6 +1131,31 @@ def main(argv: list[str] | None = None) -> int:
             retest_queue=next_queue, last_error=error, report_cycle_id=cycle_id if ready else None,
             status="failed" if had_errors else ("partial" if is_partial else "completed"),
         )
+        cycle_log_status = (
+            "error" if had_errors else (
+                "action_needed" if is_partial else (
+                    "regression_detected"
+                    if any(r.get("status_after") == "regressed" for r in (retest_out.get("results") or []))
+                    else "ok_green"
+                )
+            )
+        )
+        _emit_system_log(
+            state_dir,
+            component="cycle",
+            event="cycle_finished",
+            status=cycle_log_status,
+            started=cmd_started,
+            calls_used=int(summary["calls_used"]),
+            reason=error or ("partial" if is_partial else "completed"),
+            error=error,
+            details={
+                "partial": is_partial,
+                "report_ready": ready,
+                "remaining_count": summary["remaining_count"],
+            },
+            update_health=True,
+        )
         print(json.dumps({
             **summary, "cycle_id": cycle_id, "report_path": str(report_file) if ready else None,
             "error": error, "is_simulation": False, "harvest": harv,
@@ -931,13 +1163,232 @@ def main(argv: list[str] | None = None) -> int:
         }, ensure_ascii=False, indent=2))
         return 1 if had_errors else 0
 
+    if args.cmd == "baseline":
+        import hillclimb_eval
+        diag = hillclimb_eval.diagnose_baseline(home, state_dir=state_dir if state_dir.is_dir() else None)
+        print(json.dumps(diag, ensure_ascii=False, indent=2) if args.json else hillclimb_eval.format_baseline_markdown(diag))
+        failed = bool(
+            args.check and (
+                diag["coverage"]["association_gaps"]
+                or not diag["grader_determinism"]["ok"]
+                or diag["rule_budget"]["totals"]["over_budget_agents"]
+            )
+        )
+        if state_dir.is_dir():
+            _emit_system_log(
+                state_dir,
+                component="baseline",
+                event="baseline_check" if args.check else "baseline_diagnose",
+                status="regression_detected" if failed else "ok_green",
+                started=cmd_started,
+                reason="baseline_check_failed" if failed else "static_baseline_ok",
+                details={
+                    "check": bool(args.check),
+                    "association_gaps": len(diag["coverage"]["association_gaps"]),
+                    "grader_ok": bool(diag["grader_determinism"]["ok"]),
+                    "over_budget_agents": list(diag["rule_budget"]["totals"]["over_budget_agents"]),
+                },
+                update_health=False,
+            )
+        return 1 if failed else 0
+
+    if args.cmd == "hillclimb":
+        import hillclimb_eval
+        target_agent = args.agent or (enabled[0] if enabled else None)
+        if not target_agent:
+            parser.error("未找到启用端。")
+        if args.plan is not None:
+            plan = json.loads(args.plan.expanduser().resolve().read_text(encoding="utf-8"))
+        else:
+            plan = hillclimb_eval.build_default_plan(
+                home,
+                target_agent,
+                state_dir=state_dir if state_dir.is_dir() else None,
+                try_efforts=args.try_effort,
+                try_models=args.try_model,
+                repeats=args.repeats,
+            )
+        if args.dry_run:
+            split = hillclimb_eval.validate_split(
+                plan.get("train_cases") or [],
+                plan.get("holdout_cases") or [],
+                plan.get("contrast_cases") or [],
+            )
+            cands = plan.get("candidates") or []
+            n_cases = len(split["train_cases"]) + len(split["holdout_cases"]) + len(split["contrast_cases"])
+            eff_reps = int(args.repeats if args.plan is None else plan.get("repeats", args.repeats))
+            print(json.dumps({
+                "dry_run": True,
+                "agent": target_agent,
+                "goal": args.goal if args.goal != "auto" else plan.get("goal", "auto"),
+                "repeats": eff_reps,
+                "split": split,
+                "removed_crutches": plan.get("removed_crutches", []),
+                "candidates": [
+                    {"name": c.get("name"), "model": c.get("model"), "effort": c.get("effort"),
+                     "changed_surface": c.get("changed_surface")}
+                    for c in cands
+                ],
+                "max_planned_calls": (1 + len(cands)) * n_cases * eff_reps,
+                "calls_used": 0,
+            }, ensure_ascii=False, indent=2))
+            return 0
+        require_adapter()
+        result = hillclimb_eval.run_hillclimb(
+            home=home,
+            state_dir=state_dir,
+            agent=target_agent,
+            plan=plan,
+            goal=args.goal,
+            repeats=args.repeats,
+            persist=True,
+        )
+        rounds = result.get("rounds") or []
+        base_res = result.get("baseline") or {}
+        base_plumbing_err = bool(base_res.get("plumbing_errors") or base_res.get("unverified_models"))
+        all_plumbing_err = base_plumbing_err or (
+            bool(rounds) and all(r.get("reason_code") == "plumbing_or_model_unverified" for r in rounds)
+        )
+        _emit_system_log(
+            state_dir,
+            component="hillclimb",
+            event="hillclimb_finished",
+            status="error" if all_plumbing_err else "ok_green",
+            started=cmd_started,
+            calls_used=int(result.get("calls_made", 0)),
+            calls_saved=int(result.get("calls_saved", 0)),
+            reason=f"goal={result.get('goal')},best={(result.get('best_candidate') or {}).get('name') or 'baseline'}",
+            error="plumbing_or_model_unverified" if all_plumbing_err else None,
+            details={"agent": target_agent, "goal": result.get("goal"), "calls_reused": result.get("calls_reused", 0)},
+            update_health=True,
+        )
+        print(json.dumps({
+            "ok": True,
+            "agent": target_agent,
+            "goal": result["goal"],
+            "calls_made": result["calls_made"],
+            "calls_reused": result["calls_reused"],
+            "calls_saved": result["calls_saved"],
+            "best_candidate": result["best_candidate"],
+            "pareto": result["pareto"],
+            "report_path": str(state_dir / "reports" / "latest-hillclimb.md"),
+            "rules_mutated": False,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "impact":
+        try:
+            impact = auto_pilot.analyze_diff_impact(
+                home,
+                diff_range=args.diff_range,
+                state_dir=state_dir if state_dir.is_dir() else None,
+                include_canary=not args.no_canary,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.json:
+            print(json.dumps({k: v for k, v in impact.items() if k != "rule_snapshots"}, ensure_ascii=False, indent=2))
+        else:
+            print(auto_pilot.format_impact_markdown(impact))
+        return 0
+
+    if args.cmd == "group-ablate":
+        target_agent = args.agent or (enabled[0] if enabled else None)
+        if not target_agent:
+            parser.error("未找到启用端。")
+        if not args.dry_run:
+            require_adapter()
+        res = auto_pilot.run_group_ablation(
+            home=home,
+            state_dir=state_dir,
+            agent=target_agent,
+            dry_run=args.dry_run,
+            repeats=args.repeats,
+            max_calls=args.max_calls,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else auto_pilot.format_group_ablation_markdown(res))
+        return 1 if res.get("status") == "error" else 0
+
+    if args.cmd == "auto-check":
+        if args.background:
+            runner_cmd = _resolve_background_runner_cmd(args, home, argv)
+            extra_args = _collect_auto_check_bg_args(args)
+            spawn_res = auto_pilot.spawn_background_auto_check(
+                home, state_dir, runner_cmd=runner_cmd, extra_args=extra_args
+            )
+            ok_handoff = bool(spawn_res.get("spawned") or spawn_res.get("reason") == "already_running")
+            if not (args.quiet_on_pass and ok_handoff):
+                if args.json:
+                    print(json.dumps(spawn_res, ensure_ascii=False, indent=2))
+                elif spawn_res.get("spawned"):
+                    print(f"已启动后台自动验证（PID {spawn_res['pid']}，日志 `{spawn_res['log_path']}`）。")
+                elif spawn_res.get("reason") == "already_running":
+                    print("已有后台自动验证运行中，本次已合并跳过。")
+                else:
+                    print(f"后台自动验证启动失败：{spawn_res.get('reason', 'unknown')}")
+            return 0 if ok_handoff else 1
+
+        try:
+            result = auto_pilot.run_auto_check(
+                home,
+                state_dir,
+                diff_range=args.diff_range,
+                branch=args.branch,
+                all_branches=args.all_branches,
+                max_calls=args.max_calls,
+                include_canary=not args.no_canary,
+                include_group_ablation_on_model_change=not args.no_group_ablation,
+                dry_run=args.dry_run,
+                force=args.force,
+                quiet_on_pass=args.quiet_on_pass,
+            )
+        except Exception as exc:
+            if os.environ.get("UNHOBBLE_BG_CHILD") != "1":
+                raise
+            err_msg = f"background_crash:{type(exc).__name__}:{failure_store.scrub_text(str(exc), 160)}"
+            _emit_system_log(
+                state_dir,
+                component="auto_check",
+                event="background_crashed",
+                status="error",
+                started=cmd_started,
+                reason=err_msg,
+                error=err_msg,
+                update_health=True,
+            )
+            print(err_msg)
+            return 1
+        if args.quiet_on_pass and result.get("status") in _QUIET_PASS_STATUSES:
+            return int(result.get("exit_code", 0))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else auto_pilot.format_auto_check_markdown(result))
+        return int(result.get("exit_code", 0))
+
+    if args.cmd == "logs":
+        entries = system_log.read_logs(
+            state_dir,
+            limit=args.limit,
+            component=args.component,
+            status=args.status,
+            event=args.event,
+            since_hours=args.since_hours,
+        )
+        print(json.dumps(entries, ensure_ascii=False, indent=2) if args.json else system_log.format_logs_markdown(entries))
+        return 0
+
+    if args.cmd == "health":
+        summary = system_log.summarize_health(state_dir, stale_days=args.stale_days)
+        print(json.dumps(summary, ensure_ascii=False, indent=2) if args.json else system_log.format_health_markdown(summary))
+        return 0
+
     if args.cmd == "status":
+        import rule_lifecycle
         store = failure_store.load_failures(state_dir)
         env_store = failure_store.load_env_issues(state_dir)
         mpath = state_dir / "model_state.json"
         mstate = json.loads(mpath.read_text(encoding="utf-8")) if mpath.exists() else {}
         cstate = _load_cycle_state(state_dir)
         rqueue = cstate.get("retest_queue") or {}
+        budget_totals = rule_lifecycle.inspect_rule_budget(home, state_dir=state_dir)["totals"]
         print(json.dumps({
             "paused": pause_flag.exists(),
             "state_dir": str(state_dir),
@@ -953,6 +1404,7 @@ def main(argv: list[str] | None = None) -> int:
                 ag: (mstate.get("agents") or {}).get(ag, {}).get("effective_model")
                 for ag in enabled
             },
+            "rule_budget": budget_totals,
         }, ensure_ascii=False, indent=2))
         return 0
 
